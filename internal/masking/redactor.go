@@ -1,0 +1,337 @@
+package masking
+
+import (
+	"context"
+	"net"
+	"regexp"
+	"sort"
+	"strings"
+)
+
+// Span represents a detected sensitive substring in a text segment.
+type Span struct {
+	Start    int
+	End      int
+	Label    string
+	Source   string
+	Score    float64
+	Priority int
+}
+
+// Detection summarizes a sensitive value found without exposing the raw secret.
+type Detection struct {
+	Label  string `json:"label"`
+	Length int    `json:"length"`
+	Prefix string `json:"prefix"`
+	Source string `json:"source"`
+}
+
+// Redactor detects and masks sensitive spans using Gitleaks rules, built-in PII rules,
+// custom words/rules, and an optional AstrLink Guard local model client.
+type Redactor struct {
+	cfg      Config
+	vault    *Vault
+	guard    *AstrLinkGuardClient
+	gitleaks *GitleaksEngine
+
+	allowSet map[string]struct{}
+	wordRes  []*regexp.Regexp
+}
+
+// NewRedactor builds a Redactor from config, shared Vault, optional Guard client, and GitleaksEngine.
+func NewRedactor(cfg Config, vault *Vault, guard *AstrLinkGuardClient, gitleaks *GitleaksEngine) *Redactor {
+	allowSet := make(map[string]struct{}, len(cfg.Allowlist))
+	for _, w := range cfg.Allowlist {
+		w = strings.TrimSpace(w)
+		if w != "" {
+			allowSet[w] = struct{}{}
+		}
+	}
+
+	var wordRes []*regexp.Regexp
+	for _, w := range cfg.RedactWords {
+		w = strings.TrimSpace(w)
+		if w == "" {
+			continue
+		}
+		pat := regexp.QuoteMeta(w)
+		if cfg.CaseInsensitiveWord {
+			pat = "(?i)" + pat
+		}
+		if re, err := regexp.Compile(pat); err == nil {
+			wordRes = append(wordRes, re)
+		}
+	}
+
+	return &Redactor{
+		cfg:      cfg,
+		vault:    vault,
+		guard:    guard,
+		gitleaks: gitleaks,
+		allowSet: allowSet,
+		wordRes:  wordRes,
+	}
+}
+
+var (
+	reURLBasicAuthPassword = regexp.MustCompile(`[a-zA-Z][a-zA-Z0-9+\-.]*://[^/\s:@]+:([^/\s]{4,})@[^/\s@:/]+`)
+
+	reEmail    = regexp.MustCompile(`\b[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}\b`)
+	reCNPhone  = regexp.MustCompile(`(?:\+86[\s\-]?)?\b(1[3-9]\d{9})\b`)
+	reCNIDCard = regexp.MustCompile(`\b([1-9]\d{5}(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\d{3}[\dXx])\b`)
+	reBankCard = regexp.MustCompile(`\b(\d{16,19})\b`)
+	reUSSSN    = regexp.MustCompile(`\b(\d{3}-\d{2}-\d{4})\b`)
+	reIPv4     = regexp.MustCompile(`\b((?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(?:\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3})\b`)
+	rePhoneCtx = regexp.MustCompile(`(?i)(?:order_id|trace|req|request_id|订单号|/users/|bytes|条|\$)\s*[:=]?\s*$`)
+)
+
+// RedactText scans text, applies rules and optional AstrLink Guard, and returns masked text + detections.
+func (r *Redactor) RedactText(ctx context.Context, text string) (string, []Detection, error) {
+	masked, detections, _, err := r.redactWithMeta(ctx, text)
+	return masked, detections, err
+}
+
+func (r *Redactor) redactWithMeta(ctx context.Context, text string) (string, []Detection, string, error) {
+	if strings.TrimSpace(text) == "" {
+		return text, nil, "", nil
+	}
+
+	var spans []Span
+	var guardErrMsg string
+
+	if r.cfg.RedactSecrets {
+		if r.gitleaks != nil {
+			spans = append(spans, r.gitleaks.Scan(text)...)
+		}
+		for _, m := range reURLBasicAuthPassword.FindAllStringSubmatchIndex(text, -1) {
+			if len(m) >= 4 && m[2] >= 0 && m[3] > m[2] {
+				spans = append(spans, Span{
+					Start:    m[2],
+					End:      m[3],
+					Label:    "PASSWORD",
+					Source:   "rule:url-basic-auth",
+					Score:    1.0,
+					Priority: 2,
+				})
+			}
+		}
+	}
+
+	if r.cfg.RedactPersonal {
+		for _, m := range reEmail.FindAllStringIndex(text, -1) {
+			spans = append(spans, Span{Start: m[0], End: m[1], Label: "EMAIL", Source: "rule:email", Score: 1.0})
+		}
+		for _, m := range reCNPhone.FindAllStringSubmatchIndex(text, -1) {
+			if len(m) >= 4 && m[2] >= 0 {
+				prefixStart := max(m[0]-24, 0)
+				if !rePhoneCtx.MatchString(text[prefixStart:m[0]]) {
+					spans = append(spans, Span{Start: m[0], End: m[1], Label: "PHONE", Source: "rule:cn-phone", Score: 1.0})
+				}
+			}
+		}
+		for _, m := range reCNIDCard.FindAllStringSubmatchIndex(text, -1) {
+			if len(m) >= 4 && m[2] >= 0 && validCNIDCard(text[m[2]:m[3]]) {
+				spans = append(spans, Span{Start: m[2], End: m[3], Label: "ID_CARD", Source: "rule:cn-id-card", Score: 1.0})
+			}
+		}
+		for _, m := range reBankCard.FindAllStringSubmatchIndex(text, -1) {
+			if len(m) >= 4 && m[2] >= 0 && validLuhn(text[m[2]:m[3]]) {
+				spans = append(spans, Span{Start: m[2], End: m[3], Label: "BANK_CARD", Source: "rule:bank-card", Score: 1.0})
+			}
+		}
+		for _, m := range reUSSSN.FindAllStringSubmatchIndex(text, -1) {
+			if len(m) >= 4 && m[2] >= 0 {
+				spans = append(spans, Span{Start: m[2], End: m[3], Label: "SSN", Source: "rule:us-ssn", Score: 1.0})
+			}
+		}
+	}
+
+	if r.cfg.RedactPublicIP {
+		for _, m := range reIPv4.FindAllStringSubmatchIndex(text, -1) {
+			if len(m) >= 4 && m[2] >= 0 && isPublicIPv4(text[m[2]:m[3]]) {
+				spans = append(spans, Span{Start: m[2], End: m[3], Label: "PUBLIC_IP", Source: "rule:public-ip", Score: 1.0})
+			}
+		}
+	}
+
+	for _, re := range r.wordRes {
+		for _, m := range re.FindAllStringIndex(text, -1) {
+			spans = append(spans, Span{Start: m[0], End: m[1], Label: "TERM", Source: "word", Score: 1.0})
+		}
+	}
+
+	for _, cr := range r.cfg.CustomRules {
+		if cr.compiled == nil {
+			continue
+		}
+		src := "custom"
+		if cr.Name != "" {
+			src = "custom:" + cr.Name
+		}
+		for _, m := range cr.compiled.FindAllStringIndex(text, -1) {
+			spans = append(spans, Span{Start: m[0], End: m[1], Label: cr.Type, Source: src, Score: 1.0})
+		}
+	}
+
+	if r.cfg.AstrLinkGuard.Enabled && r.guard != nil {
+		guardSpans, err := r.guard.Detect(ctx, text)
+		if err != nil {
+			guardErrMsg = err.Error()
+			if !r.cfg.AstrLinkGuard.FailOpen {
+				return text, nil, guardErrMsg, err
+			}
+		} else {
+			spans = append(spans, guardSpans...)
+		}
+	}
+
+	if len(spans) == 0 {
+		return text, nil, guardErrMsg, nil
+	}
+
+	filtered := spans[:0]
+	for _, sp := range spans {
+		if sp.Start < 0 || sp.End > len(text) || sp.Start >= sp.End {
+			continue
+		}
+		val := text[sp.Start:sp.End]
+		if isAlreadyPlaceholder(val) {
+			continue
+		}
+		if _, allowed := r.allowSet[val]; allowed {
+			continue
+		}
+		filtered = append(filtered, sp)
+	}
+	if len(filtered) == 0 {
+		return text, nil, guardErrMsg, nil
+	}
+
+	merged := mergeSpans(filtered)
+	detections := make([]Detection, 0, len(merged))
+	for _, sp := range merged {
+		val := text[sp.Start:sp.End]
+		detections = append(detections, Detection{
+			Label:  sp.Label,
+			Length: len(val),
+			Prefix: safePrefix(val),
+			Source: sp.Source,
+		})
+	}
+
+	if r.cfg.Action != ActionMask {
+		return text, detections, guardErrMsg, nil
+	}
+
+	var b strings.Builder
+	b.Grow(len(text))
+	cursor := 0
+	for _, sp := range merged {
+		b.WriteString(text[cursor:sp.Start])
+		ph := r.vault.Mask(sp.Label, text[sp.Start:sp.End])
+		b.WriteString(ph)
+		cursor = sp.End
+	}
+	b.WriteString(text[cursor:])
+	return b.String(), detections, guardErrMsg, nil
+}
+
+func mergeSpans(spans []Span) []Span {
+	sort.Slice(spans, func(i, j int) bool {
+		if spans[i].Start != spans[j].Start {
+			return spans[i].Start < spans[j].Start
+		}
+		if spans[i].Priority != spans[j].Priority {
+			return spans[i].Priority > spans[j].Priority
+		}
+		return (spans[i].End - spans[i].Start) > (spans[j].End - spans[j].Start)
+	})
+
+	out := make([]Span, 0, len(spans))
+	for _, sp := range spans {
+		if len(out) == 0 {
+			out = append(out, sp)
+			continue
+		}
+		last := &out[len(out)-1]
+		if sp.Start < last.End {
+			continue
+		}
+		out = append(out, sp)
+	}
+	return out
+}
+
+func isAlreadyPlaceholder(s string) bool {
+	return strings.HasPrefix(s, "{{") && strings.HasSuffix(s, "}}") && placeholderLooseRe.MatchString(s)
+}
+
+func safePrefix(s string) string {
+	r := []rune(s)
+	if len(r) <= 3 {
+		return "***"
+	}
+	return string(r[:3]) + "…"
+}
+
+func validCNIDCard(id string) bool {
+	if len(id) != 18 {
+		return false
+	}
+	weights := [17]int{7, 9, 10, 5, 8, 4, 2, 1, 6, 3, 7, 9, 10, 5, 8, 4, 2}
+	checkChars := "10X98765432"
+	sum := 0
+	for i := range 17 {
+		if id[i] < '0' || id[i] > '9' {
+			return false
+		}
+		sum += int(id[i]-'0') * weights[i]
+	}
+	expected := checkChars[sum%11]
+	last := id[17]
+	if last == 'x' {
+		last = 'X'
+	}
+	return last == expected
+}
+
+func validLuhn(num string) bool {
+	if len(num) < 16 || len(num) > 19 {
+		return false
+	}
+	sum := 0
+	alt := false
+	for i := len(num) - 1; i >= 0; i-- {
+		if num[i] < '0' || num[i] > '9' {
+			return false
+		}
+		n := int(num[i] - '0')
+		if alt {
+			n *= 2
+			if n > 9 {
+				n -= 9
+			}
+		}
+		sum += n
+		alt = !alt
+	}
+	return sum%10 == 0
+}
+
+func isPublicIPv4(s string) bool {
+	ip := net.ParseIP(s)
+	if ip == nil {
+		return false
+	}
+	ip4 := ip.To4()
+	if ip4 == nil {
+		return false
+	}
+	if ip4.IsLoopback() || ip4.IsPrivate() || ip4.IsLinkLocalUnicast() || ip4.IsLinkLocalMulticast() || ip4.IsUnspecified() {
+		return false
+	}
+	if ip4[0] == 100 && ip4[1] >= 64 && ip4[1] <= 127 {
+		return false
+	}
+	return true
+}

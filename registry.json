@@ -1,0 +1,19 @@
+{
+  "schema_version": 1,
+  "plugins": [
+    {
+      "id": "cpa-masking",
+      "name": "CPA Masking",
+      "description": "Magpie-style reversible privacy masking plugin for CLIProxyAPI with embedded Gitleaks 220+ secret rules, PII redaction, optional AstrLink Guard local model scanning, streaming SSE restoration, and a CPAMC-aligned web control panel.",
+      "author": "cpa-masking",
+      "version": "0.1.0",
+      "repository": "https://github.com/cpa-masking/cpa-masking",
+      "homepage": "https://github.com/cpa-masking/cpa-masking",
+      "license": "MIT",
+      "tags": ["masking", "privacy", "gitleaks", "astrlink-guard", "cliproxyapi"],
+      "install": {
+        "type": "github-release"
+      }
+    }
+  ]
+}
