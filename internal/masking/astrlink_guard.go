@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -13,14 +12,31 @@ import (
 	"unicode/utf8"
 )
 
-const defaultGuardEndpoint = "http://127.0.0.1:8765/detect"
+// modelServerEndpoint is the /detect address persisted by releases that shipped
+// a separate model server; configs carrying it use the in-process engine.
+const modelServerEndpoint = "http://127.0.0.1:8765/detect"
 
-// AstrLinkGuardClient calls a local AstrLink Guard HTTP inference worker.
+// AstrLinkGuardClient runs the built-in guard engine, or calls an optional
+// external AstrLink Guard HTTP service when an endpoint is configured.
 type AstrLinkGuardClient struct {
 	cfg        AstrLinkGuardConfig
 	httpClient *http.Client
 	skipLabels map[string]struct{}
-	endpointFn func() string
+}
+
+// GuardStatus reports the active guard mode and health.
+type GuardStatus struct {
+	Enabled       bool   `json:"enabled"`
+	Reachable     bool   `json:"reachable"`
+	Mode          string `json:"mode"`
+	Endpoint      string `json:"endpoint,omitempty"`
+	LatencyMs     int64  `json:"latency_ms,omitempty"`
+	Model         string `json:"model,omitempty"`
+	Variant       string `json:"variant,omitempty"`
+	Error         string `json:"error,omitempty"`
+	RuntimeReady  bool   `json:"runtime_ready"`
+	RuntimeDetail string `json:"runtime_detail,omitempty"`
+	WorkerState   string `json:"worker_state"`
 }
 
 // GuardHealth reports the connectivity and model metadata of the AstrLink Guard worker.
@@ -34,13 +50,8 @@ type GuardHealth struct {
 	Error     string `json:"error,omitempty"`
 }
 
-// NewAstrLinkGuardClient creates a client for the optional local AstrLink Guard service.
+// NewAstrLinkGuardClient creates a client for the built-in engine or an external service.
 func NewAstrLinkGuardClient(cfg AstrLinkGuardConfig) *AstrLinkGuardClient {
-	return NewAstrLinkGuardClientWithResolver(cfg, nil)
-}
-
-// NewAstrLinkGuardClientWithResolver creates a client that resolves its endpoint dynamically when endpointFn is provided.
-func NewAstrLinkGuardClientWithResolver(cfg AstrLinkGuardConfig, endpointFn func() string) *AstrLinkGuardClient {
 	skip := make(map[string]struct{}, len(cfg.SkipLabels))
 	for _, l := range cfg.SkipLabels {
 		l = strings.ToLower(strings.TrimSpace(l))
@@ -58,15 +69,28 @@ func NewAstrLinkGuardClientWithResolver(cfg AstrLinkGuardConfig, endpointFn func
 			Timeout: timeout,
 		},
 		skipLabels: skip,
-		endpointFn: endpointFn,
 	}
 }
 
 func (c *AstrLinkGuardClient) resolveEndpoint() string {
-	if c.endpointFn != nil {
-		return strings.TrimSpace(c.endpointFn())
-	}
 	return strings.TrimSpace(c.cfg.Endpoint)
+}
+
+func isBuiltinGuardEndpoint(endpoint string) bool {
+	trimmed := strings.TrimSpace(endpoint)
+	return trimmed == "" || trimmed == modelServerEndpoint
+}
+
+// guardModeSummary describes the active detection path for startup logs.
+func guardModeSummary(cfg AstrLinkGuardConfig) string {
+	switch {
+	case !cfg.Enabled:
+		return "disabled"
+	case isBuiltinGuardEndpoint(cfg.Endpoint):
+		return "enabled: in-process engine"
+	default:
+		return "enabled: external " + strings.TrimSpace(cfg.Endpoint)
+	}
 }
 
 type guardDetectRequest struct {
@@ -94,7 +118,7 @@ func (c *AstrLinkGuardClient) Detect(ctx context.Context, text string) ([]Span, 
 
 	endpoint := c.resolveEndpoint()
 	if endpoint == "" {
-		return nil, errors.New("astrlink_guard local worker is not running")
+		return c.filterBuiltinSpans(localGuardDetect(text)), nil
 	}
 
 	reqBody, err := json.Marshal(guardDetectRequest{
@@ -167,11 +191,17 @@ func (c *AstrLinkGuardClient) Detect(ctx context.Context, text string) ([]Span, 
 	return out, nil
 }
 
-// CheckGuardHealth probes the local AstrLink Guard /health endpoint.
+// CheckGuardHealth reports guard health for the built-in engine or an external service.
 func CheckGuardHealth(ctx context.Context, cfg AstrLinkGuardConfig) GuardHealth {
 	endpoint := strings.TrimSpace(cfg.Endpoint)
-	if endpoint == "" {
-		endpoint = "http://127.0.0.1:8765/detect"
+	if isBuiltinGuardEndpoint(endpoint) {
+		return GuardHealth{
+			Enabled:   cfg.Enabled,
+			Reachable: true,
+			Endpoint:  "",
+			Model:     "builtin",
+			Variant:   "heuristic",
+		}
 	}
 	res := GuardHealth{
 		Enabled:  cfg.Enabled,
@@ -223,6 +253,20 @@ func CheckGuardHealth(ctx context.Context, cfg AstrLinkGuardConfig) GuardHealth 
 		res.Error = fmt.Sprintf("guard status %q", payload.Status)
 	}
 	return res
+}
+
+func (c *AstrLinkGuardClient) filterBuiltinSpans(spans []Span) []Span {
+	if len(spans) == 0 || len(c.skipLabels) == 0 {
+		return spans
+	}
+	filtered := spans[:0]
+	for _, sp := range spans {
+		if _, ignored := c.skipLabels[strings.ToLower(sp.Label)]; ignored {
+			continue
+		}
+		filtered = append(filtered, sp)
+	}
+	return filtered
 }
 
 func deriveGuardHealthURL(detectEndpoint string) string {

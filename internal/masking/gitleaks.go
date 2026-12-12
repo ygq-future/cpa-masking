@@ -74,11 +74,20 @@ var (
 	defaultGitleaksErr    error
 )
 
+// SyncedGitleaksPath returns the data-dir location for rules pulled from GitHub.
+func SyncedGitleaksPath(dataDir string) string {
+	if strings.TrimSpace(dataDir) == "" {
+		return ""
+	}
+	return filepath.Join(dataDir, "rules", "gitleaks.toml")
+}
+
 // LoadGitleaksEngine loads and compiles Gitleaks rules according to the resolution order:
 //  1. Explicit gitleaksTOMLPath (relative paths resolved from pluginDir)
-//  2. Sidecar <pluginDir>/rules/gitleaks.toml if present
-//  3. Embedded official rules/gitleaks.toml
-func LoadGitleaksEngine(gitleaksTOMLPath, pluginDir string) (*GitleaksEngine, string, error) {
+//  2. Synced <dataDir>/rules/gitleaks.toml downloaded from GitHub
+//  3. Sidecar <pluginDir>/rules/gitleaks.toml if present
+//  4. Embedded official rules/gitleaks.toml
+func LoadGitleaksEngine(gitleaksTOMLPath, pluginDir, dataDir string) (*GitleaksEngine, string, error) {
 	cfgPath := strings.TrimSpace(gitleaksTOMLPath)
 	if cfgPath != "" {
 		resolved := cfgPath
@@ -94,6 +103,20 @@ func LoadGitleaksEngine(gitleaksTOMLPath, pluginDir string) (*GitleaksEngine, st
 			return nil, "", fmt.Errorf("parse gitleaks_toml %q: %w", resolved, err)
 		}
 		return eng, "config:" + resolved, nil
+	}
+
+	if synced := SyncedGitleaksPath(dataDir); synced != "" {
+		if info, err := os.Stat(synced); err == nil && !info.IsDir() {
+			data, err := os.ReadFile(synced)
+			if err != nil {
+				return nil, "", fmt.Errorf("read synced rules %q: %w", synced, err)
+			}
+			eng, err := ParseGitleaksEngine(data)
+			if err != nil {
+				return nil, "", fmt.Errorf("parse synced rules %q: %w", synced, err)
+			}
+			return eng, "synced:" + synced, nil
+		}
 	}
 
 	if pluginDir != "" {

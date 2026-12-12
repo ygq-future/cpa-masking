@@ -10,7 +10,6 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
-	"time"
 )
 
 func TestMaskAndRestoreRoundTrip(t *testing.T) {
@@ -92,6 +91,75 @@ func TestMaskAndRestoreRoundTrip(t *testing.T) {
 	}
 }
 
+func TestEmailDoesNotAbsorbFilenameSuffix(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.RedactPersonal = true
+	svc, err := NewService(cfg, "", nil)
+	if err != nil {
+		t.Fatalf("NewService error: %v", err)
+	}
+
+	cases := []struct {
+		name     string
+		input    string
+		rawEmail string
+		keep     string
+	}{
+		{
+			name:     "hex id with json extension",
+			input:    "attachment: alice@example.com-77776fcfbd352900.json",
+			rawEmail: "alice@example.com",
+			keep:     "-77776fcfbd352900.json",
+		},
+		{
+			name:     "pdf extension",
+			input:    "attachment: report@example.com.pdf",
+			rawEmail: "report@example.com",
+			keep:     ".pdf",
+		},
+		{
+			name:     "hyphenated domain stays intact",
+			input:    "contact bob@sub-domain.example.org today",
+			rawEmail: "bob@sub-domain.example.org",
+		},
+		{
+			name:     "plain address",
+			input:    "contact alice@example.com today",
+			rawEmail: "alice@example.com",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			body, err := json.Marshal(map[string]any{
+				"model": "gpt-4o",
+				"messages": []any{
+					map[string]any{"role": "user", "content": tc.input},
+				},
+			})
+			if err != nil {
+				t.Fatalf("marshal request: %v", err)
+			}
+			res, err := svc.InterceptRequest(context.Background(), RequestInterceptRequest{
+				RequestID:    "email-" + tc.name,
+				SourceFormat: "openai",
+				Model:        "gpt-4o",
+				Body:         body,
+			}, true)
+			if err != nil {
+				t.Fatalf("InterceptRequest error: %v", err)
+			}
+			masked := string(res.Body)
+			if strings.Contains(masked, tc.rawEmail) {
+				t.Errorf("raw email %q leaked into masked body: %s", tc.rawEmail, masked)
+			}
+			if tc.keep != "" && !strings.Contains(masked, tc.keep) {
+				t.Errorf("filename tail %q should stay visible: %s", tc.keep, masked)
+			}
+		})
+	}
+}
+
 func TestStreamChunkCrossBoundaryRestore(t *testing.T) {
 	cfg := DefaultConfig()
 	svc, err := NewService(cfg, "", nil)
@@ -132,6 +200,83 @@ func TestStreamChunkCrossBoundaryRestore(t *testing.T) {
 	}
 
 	svc.HandleRequestComplete(RequestCompletion{RequestID: "stream-1"})
+}
+
+func TestStreamChunkBareJSONRestore(t *testing.T) {
+	cfg := DefaultConfig()
+	svc, err := NewService(cfg, "", nil)
+	if err != nil {
+		t.Fatalf("NewService error: %v", err)
+	}
+	defer svc.Close()
+
+	secret := "ghp_abcdefghijklmnopqrstuvwxyz0123456789"
+	ph := svc.vault.Mask("TOKEN", secret)
+	parts := []string{ph[:5], ph[5:]}
+
+	makeChunk := func(field, text string) []byte {
+		raw, marshalErr := json.Marshal(map[string]any{
+			"choices": []any{map[string]any{"index": 0, "delta": map[string]any{field: text}}},
+		})
+		if marshalErr != nil {
+			t.Fatalf("marshal chunk: %v", marshalErr)
+		}
+		return raw
+	}
+	deltaText := func(res StreamChunkInterceptResponse, original []byte, field string) string {
+		payload := res.Body
+		if len(payload) == 0 {
+			payload = original
+		}
+		var parsed map[string]any
+		if err := json.Unmarshal(payload, &parsed); err != nil {
+			t.Fatalf("unmarshal chunk result: %v", err)
+		}
+		delta := parsed["choices"].([]any)[0].(map[string]any)["delta"].(map[string]any)
+		text, _ := delta[field].(string)
+		return text
+	}
+
+	var content, reasoning strings.Builder
+	for i, part := range parts {
+		text := part
+		if i == 0 {
+			text = "token=" + part
+		}
+		original := makeChunk("content", text)
+		res, callErr := svc.InterceptStreamChunk(context.Background(), StreamChunkInterceptRequest{
+			RequestID:  "bare-1",
+			ChunkIndex: i,
+			Body:       original,
+		})
+		if callErr != nil {
+			t.Fatalf("content chunk %d error: %v", i, callErr)
+		}
+		content.WriteString(deltaText(res, original, "content"))
+	}
+	if content.String() != "token="+secret {
+		t.Fatalf("bare JSON content restore mismatch: got %q", content.String())
+	}
+
+	for i, part := range parts {
+		text := part
+		if i == 0 {
+			text = "note=" + part
+		}
+		original := makeChunk("reasoning_content", text)
+		res, callErr := svc.InterceptStreamChunk(context.Background(), StreamChunkInterceptRequest{
+			RequestID:  "bare-1",
+			ChunkIndex: len(parts) + i,
+			Body:       original,
+		})
+		if callErr != nil {
+			t.Fatalf("reasoning chunk %d error: %v", i, callErr)
+		}
+		reasoning.WriteString(deltaText(res, original, "reasoning_content"))
+	}
+	if reasoning.String() != "note="+secret {
+		t.Fatalf("bare JSON reasoning restore mismatch: got %q", reasoning.String())
+	}
 }
 
 func TestAstrLinkGuardUnicodeOffsetsAndHealth(t *testing.T) {
@@ -251,8 +396,86 @@ func TestSkipThinkingBlocks(t *testing.T) {
 	}
 }
 
+const testSyncedGitleaksTOML = `title = "synced test"
+
+[[rules]]
+id = "unit-test-token"
+description = "unit test token"
+regex = '''\{\{SECRET_[a-z0-9]{8}\}\}'''
+`
+
+func TestSyncedGitleaksRulesPrecedence(t *testing.T) {
+	dataDir := t.TempDir()
+	path := SyncedGitleaksPath(dataDir)
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatalf("mkdir rules: %v", err)
+	}
+	if err := os.WriteFile(path, []byte(testSyncedGitleaksTOML), 0o600); err != nil {
+		t.Fatalf("write synced rules: %v", err)
+	}
+
+	eng, src, err := LoadGitleaksEngine("", "", dataDir)
+	if err != nil {
+		t.Fatalf("LoadGitleaksEngine failed: %v", err)
+	}
+	if !strings.HasPrefix(src, "synced:") || eng.RuleCount() != 1 {
+		t.Fatalf("expected synced rule source with 1 rule, got source=%q count=%d", src, eng.RuleCount())
+	}
+}
+
+func TestSyncGitleaksRulesHotReload(t *testing.T) {
+	valid := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(testSyncedGitleaksTOML))
+	}))
+	defer valid.Close()
+	invalid := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("[[rules]]\nid = \"broken\"\nregex = '''([a-z]'''\n"))
+	}))
+	defer invalid.Close()
+
+	dataDir := t.TempDir()
+	svc, err := NewServiceWithDataDir(DefaultConfig(), "", dataDir, nil)
+	if err != nil {
+		t.Fatalf("NewServiceWithDataDir failed: %v", err)
+	}
+	defer svc.Close()
+
+	res, err := svc.SyncGitleaksRules(context.Background(), valid.URL)
+	if err != nil {
+		t.Fatalf("SyncGitleaksRules failed: %v", err)
+	}
+	if res.RuleCount != 1 || !strings.HasPrefix(res.Source, "synced:") {
+		t.Fatalf("unexpected sync result: %+v", res)
+	}
+
+	masked, err := svc.InterceptRequest(context.Background(), RequestInterceptRequest{
+		RequestID: "sync-hot-reload",
+		Body:      []byte(`{"model":"gpt-4o","messages":[{"role":"user","content":"token unit-secret-123456"}]}`),
+	}, true)
+	if err != nil {
+		t.Fatalf("InterceptRequest failed: %v", err)
+	}
+	if strings.Contains(string(masked.Body), "unit-secret-123456") {
+		t.Fatalf("expected synced rule to mask the token, got: %s", string(masked.Body))
+	}
+
+	if _, err := svc.SyncGitleaksRules(context.Background(), invalid.URL); err == nil {
+		t.Fatal("expected invalid rules to be rejected")
+	}
+	raw, err := os.ReadFile(SyncedGitleaksPath(dataDir))
+	if err != nil {
+		t.Fatalf("read synced rules: %v", err)
+	}
+	if !strings.Contains(string(raw), "unit-test-token") {
+		t.Fatalf("failed sync must keep the previous rules, got: %s", string(raw))
+	}
+	if count, _ := svc.RuleInfo(); count != 1 {
+		t.Fatalf("failed sync must keep the active engine, got %d rules", count)
+	}
+}
+
 func TestEmbeddedGitleaksRulesLoaded(t *testing.T) {
-	eng, src, err := LoadGitleaksEngine("", "")
+	eng, src, err := LoadGitleaksEngine("", "", "")
 	if err != nil {
 		t.Fatalf("LoadGitleaksEngine failed: %v", err)
 	}
@@ -740,111 +963,58 @@ func TestHistorySizeCapPruning(t *testing.T) {
 	}
 }
 
-func TestGuardManagerDownloadAutoLifecycleAndFailOpen(t *testing.T) {
-	modelFiles := map[string]string{
-		"config.json":          `{"id2label":{"0":"O","1":"B-private_person","2":"I-private_person"}}`,
-		"labels.json":          `{"0":"O","1":"B-private_person","2":"I-private_person"}`,
-		"model_int8.onnx":      "fake-onnx-header",
-		"model_int8.onnx_data": "fake-onnx-weights",
-		"tokenizer.json":       `{"version":"1.0"}`,
-	}
-
-	dlSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		name := strings.TrimPrefix(r.URL.Path, "/")
-		if content, ok := modelFiles[name]; ok {
-			_, _ = w.Write([]byte(content))
-			return
-		}
-		http.NotFound(w, r)
-	}))
-	defer dlSrv.Close()
-
-	workerSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/health" {
-			_ = json.NewEncoder(w).Encode(map[string]string{
-				"status":  "ok",
-				"model":   "QuantumNous/astrlink-guard",
-				"variant": "int8",
-			})
-			return
-		}
-		_ = json.NewEncoder(w).Encode(guardDetectResponse{
-			OffsetUnit: "rune",
-			Spans:      []guardSpan{{Start: 0, End: 2, Label: "private_person", Score: 0.96}},
-		})
-	}))
-	defer workerSrv.Close()
-
-	modelsRoot := filepath.Join(t.TempDir(), "models", "astrlink-guard")
-	mgr := NewGuardManager(modelsRoot, nil)
-	defer mgr.Close()
-	mgr.baseURLs = []string{dlSrv.URL}
-	mgr.ensureRuntimeFn = func(context.Context) (string, error) {
-		return "python3-test", nil
-	}
-	mgr.startWorkerFn = func(ctx context.Context, _ string) (string, func() error, error) {
-		return workerSrv.URL + "/detect", func() error {
-			<-ctx.Done()
-			return nil
-		}, nil
-	}
-
-	mgr.StartDownload()
-	var st GuardStatus
-	for range 200 {
-		st = mgr.Status(context.Background(), false)
-		if st.DownloadState == "completed" {
-			break
-		}
-		if st.DownloadState == "error" {
-			t.Fatalf("unexpected download error: %s", st.Error)
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	if !st.ModelInstalled || st.DownloadState != "completed" {
-		t.Fatalf("expected installed model after download, got: %+v", st)
-	}
-
-	mgr.SyncEnabled(true)
-	for range 200 {
-		st = mgr.Status(context.Background(), true)
-		if st.WorkerState == "running" && st.Reachable {
-			break
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	if st.WorkerState != "running" || !st.Reachable || mgr.LiveEndpoint() == "" {
-		t.Fatalf("expected running reachable worker after SyncEnabled(true), got: %+v", st)
-	}
-
-	mgr.SyncEnabled(false)
-	st = mgr.Status(context.Background(), false)
-	if st.WorkerState != "stopped" || mgr.LiveEndpoint() != "" {
-		t.Fatalf("expected stopped worker after SyncEnabled(false), got: %+v", st)
-	}
-
-	if err := mgr.DeleteModel(); err != nil {
-		t.Fatalf("DeleteModel failed: %v", err)
-	}
-	if installed, _ := mgr.IsModelInstalled(); installed {
-		t.Fatal("expected model to be removed after DeleteModel")
-	}
-
-	// Verify Fail-Open when guard is enabled but unreachable.
-	closedSrv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
-	closedURL := closedSrv.URL + "/detect"
-	closedSrv.Close()
-
+func TestBuiltinGuardAndFailOpen(t *testing.T) {
 	cfg := DefaultConfig()
 	cfg.AstrLinkGuard.Enabled = true
-	cfg.AstrLinkGuard.Endpoint = closedURL
 	svc, err := NewService(cfg, "", nil)
 	if err != nil {
 		t.Fatalf("NewService failed: %v", err)
 	}
 	defer svc.Close()
 
+	status := svc.GuardStatus(context.Background(), true)
+	if status.Mode != "builtin" || !status.Reachable || !status.RuntimeReady {
+		t.Fatalf("expected built-in guard to be ready without external runtime, got: %+v", status)
+	}
+
+	content := "联系人：\u738b\u5efa\u56fd，电话 13800138000，地址：\u5317\u4eac\u5e02\u671d\u9633\u533a\u5efa\u56fd\u8def88\u53f7"
+	body, err := json.Marshal(map[string]any{
+		"model":    "gpt-4o",
+		"messages": []map[string]string{{"role": "user", "content": content}},
+	})
+	if err != nil {
+		t.Fatalf("marshal request failed: %v", err)
+	}
 	res, err := svc.InterceptRequest(context.Background(), RequestInterceptRequest{
+		RequestID: "builtin-guard-1",
+		Body:      body,
+	}, true)
+	if err != nil {
+		t.Fatalf("InterceptRequest failed: %v", err)
+	}
+	masked := string(res.Body)
+	if !strings.Contains(masked, "{{PERSON_") {
+		t.Fatalf("expected built-in guard to mask the person name, got: %s", masked)
+	}
+	if strings.Contains(masked, "\u738b\u5efa\u56fd") {
+		t.Fatalf("expected person name to be masked, got: %s", masked)
+	}
+
+	// Verify Fail-Open when an external guard is enabled but unreachable.
+	closedSrv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	closedURL := closedSrv.URL + "/detect"
+	closedSrv.Close()
+
+	extCfg := DefaultConfig()
+	extCfg.AstrLinkGuard.Enabled = true
+	extCfg.AstrLinkGuard.Endpoint = closedURL
+	extSvc, err := NewService(extCfg, "", nil)
+	if err != nil {
+		t.Fatalf("NewService failed: %v", err)
+	}
+	defer extSvc.Close()
+
+	res, err = extSvc.InterceptRequest(context.Background(), RequestInterceptRequest{
 		RequestID: "failopen-1",
 		Body:      []byte(`{"model":"gpt-4o","messages":[{"role":"user","content":"call 13800138000"}]}`),
 	}, true)

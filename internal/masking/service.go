@@ -115,7 +115,7 @@ type PreviewResult struct {
 
 type streamRestoreState struct {
 	mu      sync.Mutex
-	pending string
+	pending map[string]string
 }
 
 // Service coordinates request redaction, response/SSE restoration, config persistence,
@@ -131,7 +131,7 @@ type Service struct {
 	gitleaks    *GitleaksEngine
 	vault       *Vault
 	history     *HistoryStore
-	guardMgr    *GuardManager
+	guardCache  *GuardStatus
 	redactor    *Redactor
 	stats       *Stats
 	streamState map[string]*streamRestoreState
@@ -149,12 +149,12 @@ func NewServiceWithDataDir(cfg Config, pluginDir, dataDir string, logFn func(lev
 	if err != nil {
 		return nil, err
 	}
-	eng, src, err := LoadGitleaksEngine(normalized.GitleaksTOML, pluginDir)
+	trimmedDataDir := strings.TrimSpace(dataDir)
+	eng, src, err := LoadGitleaksEngine(normalized.GitleaksTOML, pluginDir, trimmedDataDir)
 	if err != nil {
 		return nil, err
 	}
 
-	trimmedDataDir := strings.TrimSpace(dataDir)
 	vaultKey := strings.TrimSpace(normalized.PlaceholderKey)
 	if trimmedDataDir != "" && vaultKey == "" {
 		if _, existingKey, exists, loadErr := LoadConfigFile(ConfigFilePath(trimmedDataDir)); loadErr == nil && exists && existingKey != "" {
@@ -185,14 +185,12 @@ func NewServiceWithDataDir(cfg Config, pluginDir, dataDir string, logFn func(lev
 		}
 	}
 
-	guardMgr := NewGuardManager(ModelsDirPath(trimmedDataDir), logFn)
-	guardClient := buildGuardClient(normalized.AstrLinkGuard, guardMgr)
+	guardClient := NewAstrLinkGuardClient(normalized.AstrLinkGuard)
 
 	storedCfg := normalized.Clone()
 	storedCfg.PlaceholderKey = ""
 	if trimmedDataDir != "" {
 		if saveErr := SaveConfigFile(ConfigFilePath(trimmedDataDir), storedCfg, vaultKey); saveErr != nil {
-			guardMgr.Close()
 			return nil, saveErr
 		}
 	}
@@ -207,30 +205,14 @@ func NewServiceWithDataDir(cfg Config, pluginDir, dataDir string, logFn func(lev
 		gitleaks:    eng,
 		vault:       vault,
 		history:     history,
-		guardMgr:    guardMgr,
 		redactor:    NewRedactor(storedCfg, vault, guardClient, eng),
 		stats:       stats,
 		streamState: make(map[string]*streamRestoreState),
 		logFn:       logFn,
 	}
-	guardMgr.SyncEnabled(storedCfg.AstrLinkGuard.Enabled)
 	s.logf("info", "cpa-masking loaded %d gitleaks rule(s) from %s", s.ruleCount, src)
+	s.logf("info", "AstrLink Guard %s", guardModeSummary(storedCfg.AstrLinkGuard))
 	return s, nil
-}
-
-func buildGuardClient(cfg AstrLinkGuardConfig, guardMgr *GuardManager) *AstrLinkGuardClient {
-	ep := strings.TrimSpace(cfg.Endpoint)
-	if ep != "" && ep != defaultGuardEndpoint {
-		if guardMgr != nil {
-			guardMgr.SetExternalEndpoint(ep)
-		}
-		return NewAstrLinkGuardClient(cfg)
-	}
-	if guardMgr != nil {
-		guardMgr.SetExternalEndpoint("")
-		return NewAstrLinkGuardClientWithResolver(cfg, guardMgr.LiveEndpoint)
-	}
-	return NewAstrLinkGuardClient(cfg)
 }
 
 // Reconfigure validates and compiles updated configuration before swapping active state.
@@ -259,15 +241,13 @@ func (s *Service) ReconfigureWithDataDir(cfg Config, pluginDir, dataDir string) 
 		trimmedDataDir = curDataDir
 	}
 
-	eng, src, err := LoadGitleaksEngine(normalized.GitleaksTOML, pluginDir)
+	eng, src, err := LoadGitleaksEngine(normalized.GitleaksTOML, pluginDir, trimmedDataDir)
 	if err != nil {
 		return err
 	}
 
 	var nextHistory *HistoryStore
 	var nextStats *Stats
-	var nextGuardMgr *GuardManager
-	var oldGuardMgr *GuardManager
 
 	effectiveKey := strings.TrimSpace(normalized.PlaceholderKey)
 	if effectiveKey == "" {
@@ -293,7 +273,6 @@ func (s *Service) ReconfigureWithDataDir(cfg Config, pluginDir, dataDir string) 
 		if snap, exists, statsErr := LoadStatsFile(StatsFilePath(trimmedDataDir)); statsErr == nil && exists {
 			nextStats.LoadSnapshot(snap)
 		}
-		nextGuardMgr = NewGuardManager(ModelsDirPath(trimmedDataDir), s.logFn)
 	} else if effectiveKey == "" {
 		effectiveKey = generateVaultKey()
 	}
@@ -302,9 +281,6 @@ func (s *Service) ReconfigureWithDataDir(cfg Config, pluginDir, dataDir string) 
 	storedCfg.PlaceholderKey = ""
 	if trimmedDataDir != "" {
 		if saveErr := SaveConfigFile(ConfigFilePath(trimmedDataDir), storedCfg, effectiveKey); saveErr != nil {
-			if nextGuardMgr != nil {
-				nextGuardMgr.Close()
-			}
 			return saveErr
 		}
 	}
@@ -314,12 +290,10 @@ func (s *Service) ReconfigureWithDataDir(cfg Config, pluginDir, dataDir string) 
 		s.pluginDir = pluginDir
 	}
 	if switchingDataDir {
-		oldGuardMgr = s.guardMgr
 		s.dataDir = trimmedDataDir
 		s.vaultKey = effectiveKey
 		s.history = nextHistory
 		s.stats = nextStats
-		s.guardMgr = nextGuardMgr
 		s.vault = NewVault(effectiveKey, storedCfg.VaultMaxEntries)
 		for _, m := range nextHistory.AllMappings() {
 			s.vault.Seed(m.Placeholder, m.Label, m.Original)
@@ -328,35 +302,24 @@ func (s *Service) ReconfigureWithDataDir(cfg Config, pluginDir, dataDir string) 
 		s.vaultKey = effectiveKey
 	}
 
-	guardMgr := s.guardMgr
-	guardClient := buildGuardClient(storedCfg.AstrLinkGuard, guardMgr)
+	guardClient := NewAstrLinkGuardClient(storedCfg.AstrLinkGuard)
 	s.cfg = storedCfg
+	s.guardCache = nil
 	s.ruleCount = eng.RuleCount()
 	s.ruleSource = src
 	s.gitleaks = eng
 	s.redactor = NewRedactor(storedCfg, s.vault, guardClient, eng)
 	s.mu.Unlock()
 
-	if oldGuardMgr != nil {
-		oldGuardMgr.Close()
-	}
-	if guardMgr != nil {
-		guardMgr.SyncEnabled(storedCfg.AstrLinkGuard.Enabled)
-	}
 	s.logf("info", "cpa-masking configured with %d gitleaks rule(s) from %s", eng.RuleCount(), src)
+	s.logf("info", "AstrLink Guard %s", guardModeSummary(storedCfg.AstrLinkGuard))
 	return nil
 }
 
-// Close releases the managed AstrLink Guard worker and flushes pending statistics.
+// Close flushes pending statistics.
 func (s *Service) Close() {
 	if s == nil {
 		return
-	}
-	s.mu.RLock()
-	guardMgr := s.guardMgr
-	s.mu.RUnlock()
-	if guardMgr != nil {
-		guardMgr.Close()
 	}
 	s.saveStatsIfDirty()
 }
@@ -409,48 +372,51 @@ func (s *Service) ClearHistory() error {
 	return history.Clear()
 }
 
-// GuardStatus reports AstrLink Guard model installation, download progress, and worker health.
+// GuardStatus reports the active guard mode and health.
 func (s *Service) GuardStatus(ctx context.Context, probe bool) GuardStatus {
-	s.mu.RLock()
-	guardMgr := s.guardMgr
-	s.mu.RUnlock()
-	if guardMgr == nil {
-		return GuardStatus{DownloadState: "idle", WorkerState: "stopped"}
+	cfg := s.Config().AstrLinkGuard
+	status := GuardStatus{
+		Enabled:       cfg.Enabled,
+		Reachable:     true,
+		Mode:          "builtin",
+		Model:         "builtin",
+		Variant:       "heuristic",
+		RuntimeReady:  true,
+		RuntimeDetail: "进程内实体识别",
+		WorkerState:   "builtin",
 	}
-	return guardMgr.Status(ctx, probe)
-}
-
-// StartGuardDownload begins asynchronous download of the AstrLink Guard INT8 model.
-func (s *Service) StartGuardDownload() GuardStatus {
-	s.mu.RLock()
-	guardMgr := s.guardMgr
-	s.mu.RUnlock()
-	if guardMgr == nil {
-		return GuardStatus{DownloadState: "error", Error: "guard manager unavailable"}
+	endpoint := strings.TrimSpace(cfg.Endpoint)
+	if isBuiltinGuardEndpoint(endpoint) {
+		return status
 	}
-	return guardMgr.StartDownload()
-}
-
-// CancelGuardDownload cancels an active AstrLink Guard model download.
-func (s *Service) CancelGuardDownload() GuardStatus {
-	s.mu.RLock()
-	guardMgr := s.guardMgr
-	s.mu.RUnlock()
-	if guardMgr == nil {
-		return GuardStatus{DownloadState: "idle", WorkerState: "stopped"}
+	status.Mode = "external"
+	status.Endpoint = endpoint
+	status.Model = ""
+	status.Variant = ""
+	status.WorkerState = "external"
+	status.RuntimeDetail = "外部 AstrLink Guard 服务"
+	if !probe {
+		s.mu.RLock()
+		cached := s.guardCache
+		s.mu.RUnlock()
+		if cached != nil && cached.Mode == "external" && cached.Endpoint == endpoint {
+			return *cached
+		}
+		status.Reachable = false
+		status.Error = "尚未检测外部服务"
+		return status
 	}
-	return guardMgr.CancelDownload()
-}
-
-// DeleteGuardModel removes downloaded AstrLink Guard model files and stops any active worker.
-func (s *Service) DeleteGuardModel() error {
-	s.mu.RLock()
-	guardMgr := s.guardMgr
-	s.mu.RUnlock()
-	if guardMgr == nil {
-		return nil
-	}
-	return guardMgr.DeleteModel()
+	health := CheckGuardHealth(ctx, cfg)
+	status.Reachable = health.Reachable
+	status.LatencyMs = health.LatencyMs
+	status.Error = health.Error
+	status.Model = health.Model
+	status.Variant = health.Variant
+	cached := status
+	s.mu.Lock()
+	s.guardCache = &cached
+	s.mu.Unlock()
+	return status
 }
 
 // RuleInfo returns the compiled Gitleaks rule count and source description.
@@ -465,9 +431,12 @@ func (s *Service) VaultEntries() int {
 	return s.vault.Len()
 }
 
-// ClearVault empties all in-memory placeholder mappings.
+// ClearVault empties all in-memory placeholder mappings and any buffered stream state.
 func (s *Service) ClearVault() {
 	s.vault.Clear()
+	s.mu.Lock()
+	clear(s.streamState)
+	s.mu.Unlock()
 }
 
 // StatsSnapshot returns runtime masking counters and recent events.
@@ -501,8 +470,8 @@ func (s *Service) Preview(ctx context.Context, text string, overrideCfg *Config)
 	s.mu.RLock()
 	cfg := s.cfg
 	pluginDir := s.pluginDir
+	dataDir := s.dataDir
 	eng := s.gitleaks
-	guardMgr := s.guardMgr
 	s.mu.RUnlock()
 
 	if overrideCfg != nil {
@@ -511,7 +480,7 @@ func (s *Service) Preview(ctx context.Context, text string, overrideCfg *Config)
 			return PreviewResult{}, err
 		}
 		if validated.GitleaksTOML != cfg.GitleaksTOML {
-			loaded, _, loadErr := LoadGitleaksEngine(validated.GitleaksTOML, pluginDir)
+			loaded, _, loadErr := LoadGitleaksEngine(validated.GitleaksTOML, pluginDir, dataDir)
 			if loadErr != nil {
 				return PreviewResult{}, loadErr
 			}
@@ -521,14 +490,7 @@ func (s *Service) Preview(ctx context.Context, text string, overrideCfg *Config)
 	}
 
 	tmpVault := NewVault(cfg.PlaceholderKey, cfg.VaultMaxEntries)
-	var tmpGuard *AstrLinkGuardClient
-	if ep := strings.TrimSpace(cfg.AstrLinkGuard.Endpoint); ep != "" && ep != defaultGuardEndpoint {
-		tmpGuard = NewAstrLinkGuardClient(cfg.AstrLinkGuard)
-	} else if guardMgr != nil {
-		tmpGuard = NewAstrLinkGuardClientWithResolver(cfg.AstrLinkGuard, guardMgr.LiveEndpoint)
-	} else {
-		tmpGuard = NewAstrLinkGuardClient(cfg.AstrLinkGuard)
-	}
+	tmpGuard := NewAstrLinkGuardClient(cfg.AstrLinkGuard)
 	tmpRedactor := NewRedactor(cfg, tmpVault, tmpGuard, eng)
 
 	masked, detections, guardErr, err := tmpRedactor.redactWithMeta(ctx, text)
@@ -735,6 +697,7 @@ func (s *Service) InterceptStreamChunk(_ context.Context, req StreamChunkInterce
 	if restoredCount > 0 {
 		s.stats.RecordRestore(restoredCount)
 		s.saveStatsIfDirty()
+		s.logf("info", "masking restored %d placeholder(s) in stream %s", restoredCount, req.RequestID)
 	}
 	if !changed {
 		return StreamChunkInterceptResponse{}, nil
@@ -770,6 +733,21 @@ func (s *Service) getStreamState(requestID string) *streamRestoreState {
 }
 
 func (s *Service) restoreSSEChunk(st *streamRestoreState, chunk []byte) ([]byte, int, bool) {
+	trimmed := bytes.TrimSpace(chunk)
+	if len(trimmed) > 0 && trimmed[0] == '{' {
+		newPayload, restored, changed, handled := s.restoreSSEJSONDelta(st, trimmed)
+		if handled {
+			if changed {
+				return newPayload, restored, true
+			}
+			return chunk, restored, false
+		}
+		if out, count := s.vault.RestoreJSONRaw(trimmed); count > 0 {
+			return out, count, true
+		}
+		return chunk, 0, false
+	}
+
 	lines := bytes.Split(chunk, []byte("\n"))
 	anyChanged := false
 	totalRestored := 0
@@ -814,17 +792,23 @@ func (s *Service) restoreSSEJSONDelta(st *streamRestoreState, payload []byte) ([
 
 	changed := false
 	handled := false
+	finished := false
 	totalRestored := 0
 
-	processText := func(str string) (string, bool) {
+	if st.pending == nil {
+		st.pending = make(map[string]string, 4)
+	}
+	processText := func(slot, str string) (string, bool) {
 		handled = true
-		combined := st.pending + str
-		st.pending = ""
+		combined := st.pending[slot] + str
+		delete(st.pending, slot)
 
 		restored, count := s.vault.RestoreText(combined)
 		totalRestored += count
 		emit, hold := splitTrailingPartialPlaceholder(restored)
-		st.pending = hold
+		if hold != "" {
+			st.pending[slot] = hold
+		}
 		if count > 0 || emit != str {
 			return emit, true
 		}
@@ -832,27 +816,38 @@ func (s *Service) restoreSSEJSONDelta(st *streamRestoreState, payload []byte) ([
 	}
 
 	if choices, ok := obj["choices"].([]any); ok {
-		for _, ch := range choices {
+		for ci, ch := range choices {
 			chMap, ok := ch.(map[string]any)
 			if !ok {
 				continue
 			}
+			if reason, ok := chMap["finish_reason"].(string); ok && reason != "" {
+				finished = true
+			}
 			if delta, ok := chMap["delta"].(map[string]any); ok {
 				if content, ok := delta["content"].(string); ok {
-					if out, c := processText(content); c {
+					if out, c := processText(fmt.Sprintf("content:%d", ci), content); c {
 						delta["content"] = out
 						changed = true
 					}
 				}
+				for _, key := range []string{"reasoning_content", "reasoning"} {
+					if reasoning, ok := delta[key].(string); ok {
+						if out, c := processText(fmt.Sprintf("%s:%d", key, ci), reasoning); c {
+							delta[key] = out
+							changed = true
+						}
+					}
+				}
 				if tcs, ok := delta["tool_calls"].([]any); ok {
-					for _, tc := range tcs {
+					for ti, tc := range tcs {
 						tcMap, ok := tc.(map[string]any)
 						if !ok {
 							continue
 						}
 						if fn, ok := tcMap["function"].(map[string]any); ok {
 							if args, ok := fn["arguments"].(string); ok {
-								if out, c := processText(args); c {
+								if out, c := processText(fmt.Sprintf("args:%d:%d", ci, ti), args); c {
 									fn["arguments"] = out
 									changed = true
 								}
@@ -866,13 +861,13 @@ func (s *Service) restoreSSEJSONDelta(st *streamRestoreState, payload []byte) ([
 
 	if delta, ok := obj["delta"].(map[string]any); ok {
 		if text, ok := delta["text"].(string); ok {
-			if out, c := processText(text); c {
+			if out, c := processText("anthropic:text", text); c {
 				delta["text"] = out
 				changed = true
 			}
 		}
 		if pj, ok := delta["partial_json"].(string); ok {
-			if out, c := processText(pj); c {
+			if out, c := processText("anthropic:partial_json", pj); c {
 				delta["partial_json"] = out
 				changed = true
 			}
@@ -880,21 +875,21 @@ func (s *Service) restoreSSEJSONDelta(st *streamRestoreState, payload []byte) ([
 	}
 
 	if deltaStr, ok := obj["delta"].(string); ok {
-		if out, c := processText(deltaStr); c {
+		if out, c := processText("delta", deltaStr); c {
 			obj["delta"] = out
 			changed = true
 		}
 	}
 
 	if cands, ok := obj["candidates"].([]any); ok {
-		for _, cand := range cands {
+		for ci, cand := range cands {
 			candMap, ok := cand.(map[string]any)
 			if !ok {
 				continue
 			}
 			if content, ok := candMap["content"].(map[string]any); ok {
 				if parts, ok := content["parts"].([]any); ok {
-					for _, part := range parts {
+					for pi, part := range parts {
 						partMap, ok := part.(map[string]any)
 						if !ok {
 							continue
@@ -903,7 +898,7 @@ func (s *Service) restoreSSEJSONDelta(st *streamRestoreState, payload []byte) ([
 							continue
 						}
 						if text, ok := partMap["text"].(string); ok {
-							if out, c := processText(text); c {
+							if out, c := processText(fmt.Sprintf("gemini:%d:%d", ci, pi), text); c {
 								partMap["text"] = out
 								changed = true
 							}
@@ -911,6 +906,37 @@ func (s *Service) restoreSSEJSONDelta(st *streamRestoreState, payload []byte) ([
 					}
 				}
 			}
+		}
+	}
+
+	if finished && len(st.pending) > 0 {
+		flushSlot := func(slot string, target map[string]any, key string) {
+			held := st.pending[slot]
+			if held == "" {
+				return
+			}
+			existing, _ := target[key].(string)
+			target[key] = existing + held
+			delete(st.pending, slot)
+			changed = true
+		}
+		if choices, ok := obj["choices"].([]any); ok {
+			for ci, ch := range choices {
+				chMap, ok := ch.(map[string]any)
+				if !ok {
+					continue
+				}
+				delta, ok := chMap["delta"].(map[string]any)
+				if !ok {
+					continue
+				}
+				flushSlot(fmt.Sprintf("content:%d", ci), delta, "content")
+				flushSlot(fmt.Sprintf("reasoning_content:%d", ci), delta, "reasoning_content")
+				flushSlot(fmt.Sprintf("reasoning:%d", ci), delta, "reasoning")
+			}
+		}
+		if delta, ok := obj["delta"].(map[string]any); ok {
+			flushSlot("anthropic:text", delta, "text")
 		}
 	}
 

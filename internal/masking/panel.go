@@ -103,7 +103,7 @@ func (s *Service) HandleManagement(
 	case method == http.MethodGet && cleanPath == MgmtBase+"/dashboard":
 		cfg := s.Config()
 		ruleCount, ruleSource := s.RuleInfo()
-		checkGuard := cfg.AstrLinkGuard.Enabled || query.Get("check_guard") == "1" || strings.EqualFold(query.Get("check_guard"), "true")
+		checkGuard := query.Get("check_guard") == "1" || strings.EqualFold(query.Get("check_guard"), "true")
 		guardStatus := s.GuardStatus(ctx, checkGuard)
 		histLimit := parsePositiveInt(query.Get("limit"), 100, 1000)
 		historyEntries, historyTotal := s.History(histLimit, query.Get("q"))
@@ -204,22 +204,6 @@ func (s *Service) HandleManagement(
 		probe := query.Get("probe") == "1" || strings.EqualFold(query.Get("probe"), "true")
 		return jsonManagementResult(http.StatusOK, s.GuardStatus(ctx, probe))
 
-	case method == http.MethodPost && cleanPath == MgmtBase+"/guard/download":
-		return jsonManagementResult(http.StatusOK, s.StartGuardDownload())
-
-	case method == http.MethodPost && cleanPath == MgmtBase+"/guard/download/cancel":
-		return jsonManagementResult(http.StatusOK, s.CancelGuardDownload())
-
-	case method == http.MethodPost && cleanPath == MgmtBase+"/guard/model/delete":
-		if err := s.DeleteGuardModel(); err != nil {
-			return ManagementResult{}, &ManagementError{
-				Code:       "guard_delete_failed",
-				Message:    err.Error(),
-				HTTPStatus: http.StatusInternalServerError,
-			}
-		}
-		return jsonManagementResult(http.StatusOK, s.GuardStatus(ctx, false))
-
 	case method == http.MethodPost && cleanPath == MgmtBase+"/guard/health":
 		cfg := s.Config().AstrLinkGuard
 		if len(body) > 0 {
@@ -241,10 +225,21 @@ func (s *Service) HandleManagement(
 				cfg.TimeoutMs = req.TimeoutMs
 			}
 		}
-		if strings.TrimSpace(cfg.Endpoint) == "" || strings.TrimSpace(cfg.Endpoint) == defaultGuardEndpoint {
+		if isBuiltinGuardEndpoint(cfg.Endpoint) {
 			return jsonManagementResult(http.StatusOK, s.GuardStatus(ctx, true))
 		}
 		return jsonManagementResult(http.StatusOK, CheckGuardHealth(ctx, cfg))
+
+	case method == http.MethodPost && cleanPath == MgmtBase+"/rules/sync":
+		res, err := s.SyncGitleaksRules(ctx, "")
+		if err != nil {
+			return ManagementResult{}, &ManagementError{
+				Code:       "rules_sync_failed",
+				Message:    err.Error(),
+				HTTPStatus: http.StatusBadGateway,
+			}
+		}
+		return jsonManagementResult(http.StatusOK, res)
 
 	case method == http.MethodPost && cleanPath == MgmtBase+"/stats/reset":
 		s.ResetStats()

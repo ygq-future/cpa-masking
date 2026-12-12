@@ -88,73 +88,46 @@ func StatsFilePath(dataDir string) string {
 	return filepath.Join(dataDir, StatsFileName)
 }
 
-// ModelsDirPath returns the directory for downloaded local models within dataDir.
-func ModelsDirPath(dataDir string) string {
-	if strings.TrimSpace(dataDir) == "" {
-		return ""
-	}
-	return filepath.Join(dataDir, "models", "astrlink-guard")
-}
-
-// ExtractPluginConfigYAML resolves data_dir / state_path and extracts this plugin's YAML section
-// from either a bare plugin config block or a full CLIProxyAPI config.yaml document.
-func ExtractPluginConfigYAML(raw []byte) (dataDir string, sectionYAML []byte, hasExplicitFields bool, err error) {
+// ExtractPluginDataDir resolves data_dir / state_path from either a bare plugin
+// config block or a full CLIProxyAPI config.yaml document. Behavior settings are
+// read exclusively from config.json.
+func ExtractPluginDataDir(raw []byte) (string, error) {
 	if len(bytes.TrimSpace(raw)) == 0 {
-		return "", nil, false, nil
+		return "", nil
 	}
 
 	var top map[string]any
 	if unmarshalErr := yaml.Unmarshal(raw, &top); unmarshalErr != nil {
-		return "", nil, false, fmt.Errorf("invalid config yaml: %w", unmarshalErr)
+		return "", fmt.Errorf("invalid config yaml: %w", unmarshalErr)
 	}
 	if len(top) == 0 {
-		return "", nil, false, nil
+		return "", nil
 	}
 
 	sectionMap := top
-	usingFullDoc := false
 	if pluginsRaw, hasPlugins := top["plugins"]; hasPlugins {
-		usingFullDoc = true
 		pluginsMap, ok := pluginsRaw.(map[string]any)
 		if !ok {
-			return "", nil, false, nil
+			return "", nil
 		}
 		configsMap, ok := pluginsMap["configs"].(map[string]any)
 		if !ok {
-			return "", nil, false, nil
+			return "", nil
 		}
 		pluginMap, ok := configsMap[PluginID].(map[string]any)
 		if !ok {
-			return "", nil, false, nil
+			return "", nil
 		}
 		sectionMap = pluginMap
 	}
 
 	if rawDir, ok := sectionMap["data_dir"].(string); ok && strings.TrimSpace(rawDir) != "" {
-		dataDir = filepath.Clean(strings.TrimSpace(rawDir))
-	} else if rawState, ok := sectionMap["state_path"].(string); ok && strings.TrimSpace(rawState) != "" {
-		dataDir = filepath.Clean(filepath.Dir(strings.TrimSpace(rawState)))
+		return filepath.Clean(strings.TrimSpace(rawDir)), nil
 	}
-
-	for key := range sectionMap {
-		switch key {
-		case "data_dir", "state_path", "enabled", "priority":
-		default:
-			hasExplicitFields = true
-		}
+	if rawState, ok := sectionMap["state_path"].(string); ok && strings.TrimSpace(rawState) != "" {
+		return filepath.Clean(filepath.Dir(strings.TrimSpace(rawState))), nil
 	}
-
-	if usingFullDoc {
-		encoded, marshalErr := yaml.Marshal(sectionMap)
-		if marshalErr != nil {
-			return "", nil, false, fmt.Errorf("marshal plugin yaml section: %w", marshalErr)
-		}
-		sectionYAML = encoded
-	} else {
-		sectionYAML = raw
-	}
-
-	return dataDir, sectionYAML, hasExplicitFields, nil
+	return "", nil
 }
 
 // LoadConfigFile loads config.json from disk, filling canonical defaults for absent fields.

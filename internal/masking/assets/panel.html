@@ -437,6 +437,13 @@
         background: var(--destructive-10); border-color: var(--destructive-30);
       }
     }
+    .btn-danger {
+      background: var(--danger-color); border-color: var(--danger-color); color: #fff;
+    }
+    @media (hover: hover) and (pointer: fine) {
+      .btn-danger:hover:not(:disabled) { filter: brightness(1.08); }
+    }
+    .btn-danger:active:not(:disabled) { filter: brightness(0.94); }
     .btn-sm { height: 27px; padding: 0 10px; font-size: 11.5px; gap: 5px; }
     .btn-xs { height: 24px; padding: 0 9px; font-size: 11px; gap: 4px; }
 
@@ -740,29 +747,16 @@
     }
     .det-pill strong { color: var(--text-primary); }
 
-    /* Guard Model Box & Progress */
-    .guard-model-box {
+    /* Guard Status Box */
+    .guard-engine-box {
       display: flex; flex-direction: column; gap: 10px; padding: 12px 14px;
       border-radius: 12px; border: 1px solid var(--border-color); background: var(--inset-surface);
     }
-    .guard-model-row {
+    .guard-engine-row {
       display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
     }
-    .guard-model-meta {
+    .guard-engine-meta {
       font-family: var(--font-mono); font-size: 12px; color: var(--text-secondary);
-    }
-    .guard-progress-wrap { display: flex; flex-direction: column; gap: 6px; }
-    .guard-progress-head {
-      display: flex; align-items: center; justify-content: space-between; gap: 8px;
-      font-family: var(--font-mono); font-size: 11.5px; color: var(--text-secondary);
-    }
-    .progress-track {
-      width: 100%; height: 6px; border-radius: 9999px; overflow: hidden;
-      background: color-mix(in srgb, var(--text-primary) 10%, transparent);
-    }
-    .progress-fill {
-      height: 100%; width: 0%; border-radius: 9999px;
-      background: var(--viz-success); transition: width 180ms var(--ease-smooth);
     }
 
     /* History Search & Copyable Tokens */
@@ -810,14 +804,15 @@
     .section-eyebrow-mark { color: var(--viz-success); font-size: 12px; }
     .usage-table-wrap {
       border: 1px solid var(--border-color); border-radius: 14px;
-      background: var(--card-surface); overflow-x: auto;
+      background: var(--card-surface); overflow: auto;
     }
+    #panelOverview .usage-table-wrap { max-height: 52vh; }
     table.usage-table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
     table.usage-table th {
       text-align: left; padding: 10px 14px; font-size: 11px; font-weight: 650;
       text-transform: uppercase; letter-spacing: 0.05em; color: var(--text-tertiary);
       border-bottom: 1px solid var(--border-color); background: var(--inset-surface);
-      white-space: nowrap;
+      white-space: nowrap; position: sticky; top: 0; z-index: 2;
     }
     table.usage-table td {
       padding: 10px 14px; border-bottom: 1px solid color-mix(in srgb, var(--border-color) 65%, transparent);
@@ -829,6 +824,31 @@
       padding: 32px 16px; text-align: center; color: var(--text-tertiary); font-size: 13px;
     }
     .usage-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+
+    /* Overview fit-to-viewport layout: the recent-record list owns the page
+       height and scrolls internally while the preview card stays collapsed. */
+    body.overview-fit { overflow-y: hidden; }
+    body.overview-fit .page-shell {
+      height: 100vh; height: 100dvh; min-height: 0; padding-bottom: 20px;
+    }
+    body.overview-fit .page-transition { flex: 1 1 auto; min-height: 0; }
+    body.overview-fit section.tab-panel { min-height: 0; }
+    body.overview-fit #panelOverview {
+      flex: 1; min-height: 0; overflow: hidden;
+    }
+    body.overview-fit #panelOverview .usage-section {
+      flex: 1; min-height: 0;
+    }
+    body.overview-fit #panelOverview .usage-table-wrap {
+      flex: 1; min-height: 0; max-height: none; overflow: auto;
+    }
+    .collapsible-head { cursor: pointer; user-select: none; }
+    .collapsible-head:focus-visible { outline: 2px solid var(--primary-color); outline-offset: 3px; }
+    .collapse-chevron { transition: transform 180ms var(--ease-fade); color: var(--text-tertiary); }
+    .preview-card.is-open .collapse-chevron { transform: rotate(180deg); }
+    .collapsible-body { display: flex; flex-direction: column; gap: 12px; padding-top: 4px; }
+    .collapsible-body[hidden] { display: none; }
+    .preview-toolbar { display: flex; justify-content: flex-end; gap: 8px; }
 
     /* Floating Save Bar */
     .floating-bar-wrap {
@@ -920,6 +940,10 @@
     }
 
     @media (max-width: 900px) {
+      body.overview-fit { overflow-y: auto; }
+      body.overview-fit .page-shell { height: auto; min-height: 100%; }
+      body.overview-fit #panelOverview { overflow: visible; }
+      body.overview-fit #panelOverview .usage-table-wrap { max-height: 52vh; }
       .overview-strip { grid-template-columns: 1fr; }
       .strip-hero { border-right: 0; border-bottom: 1px solid var(--border-color); }
       .field-list { grid-template-columns: 1fr; }
@@ -1058,43 +1082,7 @@
                 <span id="guardAccentBar" class="cell-accent-bar" style="--cell-accent: var(--text-quaternary)"></span>
               </div>
               <div id="valGuardStatus" class="cell-value">未启用</div>
-              <div id="valGuardDesc" class="cell-desc">点击前往配置本地模型</div>
-            </div>
-          </div>
-        </div>
-
-        <div class="section-card">
-          <div class="section-card-header">
-            <span class="section-index-badge">试一试</span>
-            <div class="section-card-heading">
-              <h3 class="section-card-title">实时脱敏与原样还原测试</h3>
-              <p class="section-card-desc">在本地模拟请求离开网关时的脱敏结果（支持使用右侧配置页尚未保存的草稿规则实时预览），不会写入内存映射池。</p>
-            </div>
-            <div class="section-card-actions">
-              <button type="button" class="btn btn-secondary btn-sm" onclick="fillPreviewSample()">填入示例</button>
-              <button type="button" id="btnRunPreview" class="btn btn-primary btn-sm" onclick="runPreview()">运行脱敏测试</button>
-            </div>
-          </div>
-
-          <textarea id="previewInput" class="cp-textarea" placeholder="粘贴包含 API Key、数据库密码、邮箱、手机号或自由文本人名的内容..."></textarea>
-
-          <div id="previewDetections" class="detection-pills" hidden></div>
-          <div id="previewGuardNotice" class="modal-error" hidden></div>
-
-          <div class="preview-grid">
-            <div class="preview-box">
-              <div class="preview-box-head">
-                <span>发送给 AI 的脱敏文本</span>
-                <span id="previewActionBadge" class="badge">mask</span>
-              </div>
-              <pre id="previewMaskedOut" class="preview-pre">点击「运行脱敏测试」查看发给上游模型的内容...</pre>
-            </div>
-            <div class="preview-box">
-              <div class="preview-box-head">
-                <span>响应返回时的原样还原</span>
-                <span id="previewRestoreBadge" class="badge badge-ok" hidden>100% 还原</span>
-              </div>
-              <pre id="previewRestoredOut" class="preview-pre">此处展示模型输出经本地映射还原后的结果...</pre>
+              <div id="valGuardDesc" class="cell-desc">进程内识别 · 人名、地址、账号、出生日期</div>
             </div>
           </div>
         </div>
@@ -1114,6 +1102,53 @@
           </div>
           <div id="recentEventsWrap" class="usage-table-wrap">
             <div class="empty-state">暂无脱敏记录，发起 AI 请求后将自动按「原文 + 占位符」去重统计次数。</div>
+          </div>
+        </div>
+
+        <div id="previewCard" class="section-card preview-card">
+          <div id="previewToggle" class="section-card-header collapsible-head" role="button" tabindex="0"
+               aria-expanded="false" aria-controls="previewBody"
+               onclick="togglePreviewSection()" onkeydown="onPreviewToggleKey(event)">
+            <span class="section-index-badge">试一试</span>
+            <div class="section-card-heading">
+              <h3 class="section-card-title">实时脱敏与原样还原测试</h3>
+              <p class="section-card-desc">在本地模拟请求离开网关时的脱敏结果与原样还原，支持使用配置页尚未保存的草稿规则，不会写入内存映射池。</p>
+            </div>
+            <div class="section-card-actions">
+              <span id="previewToggleHint" class="meta-muted">展开</span>
+              <svg id="previewChevron" class="icon icon-sm collapse-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <polyline points="6 9 12 15 18 9"/>
+              </svg>
+            </div>
+          </div>
+
+          <div id="previewBody" class="collapsible-body" hidden>
+            <div class="preview-toolbar">
+              <button type="button" class="btn btn-secondary btn-sm" onclick="fillPreviewSample()">填入示例</button>
+              <button type="button" id="btnRunPreview" class="btn btn-primary btn-sm" onclick="runPreview()">运行脱敏测试</button>
+            </div>
+
+            <textarea id="previewInput" class="cp-textarea" placeholder="粘贴包含 API Key、数据库密码、邮箱、手机号或自由文本人名的内容..."></textarea>
+
+            <div id="previewDetections" class="detection-pills" hidden></div>
+            <div id="previewGuardNotice" class="modal-error" hidden></div>
+
+            <div class="preview-grid">
+              <div class="preview-box">
+                <div class="preview-box-head">
+                  <span>发送给 AI 的脱敏文本</span>
+                  <span id="previewActionBadge" class="badge">mask</span>
+                </div>
+                <pre id="previewMaskedOut" class="preview-pre">点击「运行脱敏测试」查看发给上游模型的内容...</pre>
+              </div>
+              <div class="preview-box">
+                <div class="preview-box-head">
+                  <span>响应返回时的原样还原</span>
+                  <span id="previewRestoreBadge" class="badge badge-ok" hidden>100% 还原</span>
+                </div>
+                <pre id="previewRestoredOut" class="preview-pre">此处展示模型输出经本地映射还原后的结果...</pre>
+              </div>
+            </div>
           </div>
         </div>
       </section>
@@ -1250,9 +1285,10 @@
               <span class="section-index-badge">03</span>
               <div class="section-card-heading">
                 <h3 class="section-card-title">自定义规则与 Gitleaks 规则库</h3>
-                <p class="section-card-desc">无需手写 YAML，直接在界面增删前缀或正则表达式规则，并可指定外部 Gitleaks TOML。</p>
+                <p class="section-card-desc">增删自定义前缀/正则规则，指定外部 Gitleaks TOML，或从 GitHub 同步最新官方规则。</p>
               </div>
               <div class="section-card-actions">
+                <button type="button" id="btnSyncRules" class="btn btn-secondary btn-sm" onclick="syncGitleaksRules()" title="从 GitHub 拉取官方 gitleaks.toml 并立即重载">同步最新规则</button>
                 <button type="button" class="btn btn-secondary btn-sm" onclick="addCustomRule()">+ 添加规则</button>
               </div>
             </div>
@@ -1263,7 +1299,7 @@
               <div class="field-row split-control">
                 <div class="field-copy">
                   <label class="field-title" for="cfgGitleaksToml">外部 Gitleaks 规则路径（可选）</label>
-                  <span id="gitleaksSourceHint" class="field-hint field-hint-mono">留空默认使用内嵌官方 220+ 规则；相对路径基于插件目录解析</span>
+                  <span id="gitleaksSourceHint" class="field-hint field-hint-mono">留空使用内嵌或已同步的官方规则；相对路径基于插件目录解析</span>
                 </div>
                 <div class="field-control">
                   <input type="text" id="cfgGitleaksToml" class="cp-input cp-input-full" placeholder="例如 custom/gitleaks.toml（留空使用内嵌）" oninput="onConfigFormInput()">
@@ -1286,53 +1322,49 @@
             <div class="section-card-header">
               <span class="section-index-badge">04</span>
               <div class="section-card-heading">
-                <h3 class="section-card-title">AstrLink Guard 本地小模型（可选）</h3>
-                <p class="section-card-desc">一键下载 QuantumNous/astrlink-guard INT8 ONNX 模型（约 39 MB），识别自由文本中的人名、地址、账号等正则难以覆盖的隐私。</p>
+                <h3 class="section-card-title">AstrLink Guard 实体识别</h3>
+                <p class="section-card-desc">在 CPA 进程内识别人名、地址、账号与出生日期，按置信度阈值合并结果；也可配置外部 HTTP /detect 服务。</p>
               </div>
               <div class="section-card-actions">
-                <span id="guardConnBadge" class="badge">未下载</span>
-                <button type="button" id="btnDownloadGuard" class="btn btn-primary btn-sm" onclick="startGuardDownload()">下载模型</button>
-                <button type="button" id="btnCancelGuardDownload" class="btn btn-secondary btn-sm" onclick="cancelGuardDownload()" hidden>取消下载</button>
-                <button type="button" id="btnDeleteGuardModel" class="btn btn-danger-ghost btn-sm" onclick="deleteGuardModel()" hidden>删除模型</button>
+                <span id="guardConnBadge" class="badge">未启用</span>
               </div>
             </div>
 
-            <div class="guard-model-box">
-              <div class="guard-model-row">
-                <span id="guardModelSummary" class="guard-model-meta">模型状态检查中...</span>
-              </div>
-              <div id="guardProgressWrap" class="guard-progress-wrap" hidden>
-                <div class="guard-progress-head">
-                  <span id="guardProgressStage">准备下载...</span>
-                  <span id="guardProgressBytes">0%</span>
-                </div>
-                <div class="progress-track">
-                  <div id="guardProgressBar" class="progress-fill" style="width:0%"></div>
-                </div>
+            <div class="guard-engine-box">
+              <div class="guard-engine-row">
+                <span id="guardEngineSummary" class="guard-engine-meta">识别在 CPA 进程内完成</span>
               </div>
               <div id="guardErrorBanner" class="modal-error" hidden></div>
             </div>
 
             <div class="field-list">
-              <div class="field-row full-width">
-                <div class="field-copy" style="display:flex;flex-direction:row;align-items:center;justify-content:space-between;gap:16px">
-                  <div class="field-copy">
-                    <label class="field-title" for="cfgGuardEnabled">启用 AstrLink Guard 本地模型审查</label>
-                    <span class="field-hint">开启并保存后自动在后台启动本地推理服务，关闭并保存后自动关闭（模型不可用或超时自动放行，不影响正常请求）</span>
-                  </div>
-                  <div class="field-control">
-                    <label class="toggle-switch">
-                      <input type="checkbox" id="cfgGuardEnabled" onchange="onConfigFormInput()">
-                      <span class="toggle-slider"></span>
-                    </label>
-                  </div>
+              <div class="field-row split-control">
+                <div class="field-copy">
+                  <label class="field-title" for="cfgGuardEnabled">启用本地实体识别</label>
+                  <span class="field-hint">保存后立即生效；外部服务不可达时自动放行，不影响正常请求</span>
+                </div>
+                <div class="field-control">
+                  <label class="toggle-switch">
+                    <input type="checkbox" id="cfgGuardEnabled" onchange="onConfigFormInput()">
+                    <span class="toggle-slider"></span>
+                  </label>
+                </div>
+              </div>
+
+              <div class="field-row split-control">
+                <div class="field-copy">
+                  <label class="field-title" for="cfgGuardEndpoint">外部 AstrLink Guard 服务地址（可选）</label>
+                  <span class="field-hint">留空时在 CPA 进程内识别；填写后调用该 HTTP /detect 服务</span>
+                </div>
+                <div class="field-control">
+                  <input type="text" id="cfgGuardEndpoint" class="cp-input cp-input-full" placeholder="例如 http://127.0.0.1:8765/detect" oninput="onConfigFormInput()">
                 </div>
               </div>
 
               <div class="field-row full-width">
                 <div class="field-copy">
                   <label class="field-title">忽略的 Guard 实体标签 (Skip Labels)</label>
-                  <span class="field-hint">若希望保留某类实体（如个人日期或 URL），可加入忽略列表</span>
+                  <span class="field-hint">若希望保留某类实体（如 PERSON 或 DATE），可加入忽略列表</span>
                   <div id="chipGuardSkipLabels" class="chip-editor"></div>
                 </div>
               </div>
@@ -1438,6 +1470,21 @@
     </div>
   </div>
 
+  <div id="confirmModal" class="modal-backdrop" hidden onclick="if (event.target === this) resolveConfirm(false)">
+    <div class="modal" role="alertdialog" aria-modal="true" aria-labelledby="confirmTitle" aria-describedby="confirmDesc">
+      <div class="modal-header">
+        <h2 id="confirmTitle" class="modal-title">确认操作</h2>
+      </div>
+      <div class="modal-body">
+        <p id="confirmDesc" class="modal-desc"></p>
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="btn btn-secondary" onclick="resolveConfirm(false)">取消</button>
+        <button type="button" id="btnConfirmAction" class="btn btn-danger" onclick="resolveConfirm(true)">确认</button>
+      </div>
+    </div>
+  </div>
+
   <script>
     const MGMT_BASE = "/v0/management/plugins/cpa-masking";
     const THEME_STORAGE_KEY = "cpa_masking_theme";
@@ -1466,7 +1513,8 @@
     let historyEntries = [];
     let historyTotal = 0;
     let historySearchTimer = null;
-    let guardPollTimer = null;
+    let overviewRefreshTimer = null;
+    let historyRenderKey = "";
     const pendingChipCommitters = {};
 
     function el(id) { return document.getElementById(id); }
@@ -1719,6 +1767,35 @@
       setTimeout(() => { modal.hidden = true; }, 180);
     }
 
+    let confirmResolver = null;
+
+    function askConfirm({ title, message, confirmText }) {
+      const modal = el("confirmModal");
+      if (!modal) return Promise.resolve(false);
+      el("confirmTitle").textContent = title || "确认操作";
+      el("confirmDesc").textContent = message || "";
+      el("btnConfirmAction").textContent = confirmText || "确认";
+      modal.hidden = false;
+      requestAnimationFrame(() => modal.classList.add("is-open"));
+      setTimeout(() => {
+        const btn = el("btnConfirmAction");
+        if (btn) btn.focus();
+      }, 60);
+      return new Promise(resolve => { confirmResolver = resolve; });
+    }
+
+    function resolveConfirm(ok) {
+      const modal = el("confirmModal");
+      if (!modal || modal.hidden) return;
+      modal.classList.remove("is-open");
+      const done = confirmResolver;
+      confirmResolver = null;
+      setTimeout(() => {
+        modal.hidden = true;
+        if (done) done(Boolean(ok));
+      }, 180);
+    }
+
     async function submitManualKey() {
       const input = el("manualKeyInput");
       const errBox = el("keyModalError");
@@ -1797,7 +1874,55 @@
         const p = el(id);
         if (p) p.hidden = k !== tabId;
       });
+      applyOverviewLayout();
       updateFloatingBarsVisibility();
+      if (tabId === "overview") refreshRecentRecords().catch(() => {});
+    }
+
+    function onPreviewToggleKey(event) {
+      if (event.key === "Enter" || event.key === " ") {
+        event.preventDefault();
+        togglePreviewSection();
+      }
+    }
+
+    function togglePreviewSection(force) {
+      const body = el("previewBody");
+      if (!body) return;
+      const open = typeof force === "boolean" ? force : body.hidden;
+      body.hidden = !open;
+      const head = el("previewToggle");
+      if (head) head.setAttribute("aria-expanded", open ? "true" : "false");
+      const card = el("previewCard");
+      if (card) card.classList.toggle("is-open", open);
+      const hint = el("previewToggleHint");
+      if (hint) hint.textContent = open ? "收起" : "展开";
+      applyOverviewLayout();
+    }
+
+    function applyOverviewLayout() {
+      const body = el("previewBody");
+      const fit = currentTabId === "overview" && Boolean(body && body.hidden);
+      document.body.classList.toggle("overview-fit", fit);
+    }
+
+    function startOverviewAutoRefresh() {
+      if (overviewRefreshTimer) clearInterval(overviewRefreshTimer);
+      overviewRefreshTimer = setInterval(() => {
+        if (document.hidden || currentTabId !== "overview") return;
+        const active = document.activeElement;
+        if (active && active.id === "historySearchInput") return;
+        refreshRecentRecords().catch(() => {});
+      }, 5000);
+    }
+
+    async function refreshRecentRecords() {
+      const q = el("historySearchInput") ? el("historySearchInput").value.trim() : "";
+      const params = new URLSearchParams();
+      params.set("limit", "100");
+      if (q) params.set("q", q);
+      const data = await apiFetch(MGMT_BASE + "/dashboard?" + params.toString());
+      renderDashboard(data, true);
     }
 
     // ---- Chip Tag Editor Component ----
@@ -1821,8 +1946,14 @@
         del.className = "chip-del";
         del.textContent = "×";
         del.setAttribute("aria-label", "移除 " + val);
-        del.onclick = (e) => {
+        del.onclick = async (e) => {
           e.stopPropagation();
+          const confirmed = await askConfirm({
+            title: "移除标签",
+            message: "将从当前配置草稿中移除「" + val + "」，保存后生效。",
+            confirmText: "移除"
+          });
+          if (!confirmed) return;
           items.splice(idx, 1);
           renderChipEditor(containerId, listKey, placeholderText, quickItems, false);
           onConfigFormInput();
@@ -2063,7 +2194,13 @@
         delBtn.type = "button";
         delBtn.className = "btn btn-danger-ghost btn-sm";
         delBtn.textContent = "删除";
-        delBtn.onclick = () => {
+        delBtn.onclick = async () => {
+          const confirmed = await askConfirm({
+            title: "删除自定义规则",
+            message: "将从当前配置草稿中移除「" + (rule.name || rule.type || "未命名规则") + "」，保存后生效。",
+            confirmText: "删除规则"
+          });
+          if (!confirmed) return;
           rules.splice(idx, 1);
           renderCustomRules();
           onConfigFormInput();
@@ -2136,7 +2273,7 @@
         gitleaks_toml: String(c.gitleaks_toml || "").trim(),
         astrlink_guard: {
           enabled: Boolean(g.enabled),
-          endpoint: String(g.endpoint || "http://127.0.0.1:8765/detect").trim() || "http://127.0.0.1:8765/detect",
+          endpoint: String(g.endpoint || "").trim(),
           threshold: thr,
           timeout_ms: tmo > 0 ? tmo : 3000,
           fail_open: true,
@@ -2171,6 +2308,7 @@
       el("cfgGitleaksToml").value = normalized.gitleaks_toml;
       el("cfgVaultMaxEntries").value = String(normalized.vault_max_entries);
       el("cfgGuardEnabled").checked = normalized.astrlink_guard.enabled;
+      if (el("cfgGuardEndpoint")) el("cfgGuardEndpoint").value = normalized.astrlink_guard.endpoint;
 
       renderChipEditor("chipRedactWords", "redact_words", "输入敏感词后按回车，如 Nightjar");
       renderChipEditor("chipAllowlist", "allowlist", "输入放行原文后按回车，如 team@example.com");
@@ -2194,7 +2332,7 @@
       base.vault_max_entries = Math.max(100, parseInt(el("cfgVaultMaxEntries").value || "10000", 10) || 10000);
       base.astrlink_guard = {
         enabled: el("cfgGuardEnabled").checked,
-        endpoint: prevGuard.endpoint || "http://127.0.0.1:8765/detect",
+        endpoint: el("cfgGuardEndpoint") ? el("cfgGuardEndpoint").value.trim() : (prevGuard.endpoint || ""),
         threshold: typeof prevGuard.threshold === "number" ? prevGuard.threshold : 0.8,
         timeout_ms: prevGuard.timeout_ms || 3000,
         fail_open: true,
@@ -2233,8 +2371,13 @@
       updateFloatingBarsVisibility();
     }
 
-    function resetConfigForm() {
-      if (savedConfigSnapshot) applyConfigToForm(savedConfigSnapshot);
+    async function resetConfigForm() {
+      const confirmed = await askConfirm({
+        title: "放弃未保存的修改",
+        message: "将把当前表单恢复到上次保存并生效的配置，未保存的修改会丢失。",
+        confirmText: "放弃修改"
+      });
+      if (confirmed && savedConfigSnapshot) applyConfigToForm(savedConfigSnapshot);
     }
 
     async function saveConfig() {
@@ -2254,7 +2397,7 @@
           body: JSON.stringify(payload)
         });
         applyConfigToForm(res.config || payload);
-        await loadDashboard(false);
+        await loadDashboard(true);
         showToast("配置已保存并立即生效", "success");
       } catch (err) {
         if (err.status !== 401) showToast("保存失败：" + err.message, "error");
@@ -2262,7 +2405,7 @@
       }
     }
 
-    // ---- Guard Model Management & Live Polling ----
+    // ---- Dashboard Header, Guard Status & Storage ----
     function formatBytes(bytes) {
       const n = Number(bytes) || 0;
       if (n <= 0) return "0 B";
@@ -2283,12 +2426,14 @@
       metaParts.push('<span>' + escHtml(actInfo.text) + '</span>');
       metaParts.push('<span>内存映射 ' + (vaultEntries || 0) + ' 条</span>');
       if (cfg && cfg.astrlink_guard && cfg.astrlink_guard.enabled) {
-        if (guard && guard.worker_state === "starting") {
-          metaParts.push('<span class="meta-warn">AstrLink Guard 启动中</span>');
-        } else if (guard && guard.reachable) {
-          metaParts.push('<span class="meta-ok">AstrLink Guard 在线 (' + (guard.latency_ms || 0) + 'ms)</span>');
+        if (guard && guard.mode === "external") {
+          if (guard.reachable) {
+            metaParts.push('<span class="meta-ok">AstrLink Guard 外部在线 (' + (guard.latency_ms || 0) + 'ms)</span>');
+          } else {
+            metaParts.push('<span class="meta-warn">AstrLink Guard 外部不可达</span>');
+          }
         } else {
-          metaParts.push('<span class="meta-warn">AstrLink Guard 未就绪</span>');
+          metaParts.push('<span class="meta-ok">AstrLink Guard 进程内</span>');
         }
       } else {
         metaParts.push('<span class="meta-muted">AstrLink Guard 未启用</span>');
@@ -2300,155 +2445,85 @@
       const g = guard || {};
       const cfg = (dashboardData && dashboardData.config) || savedConfigSnapshot || {};
       const enabled = typeof g.enabled === "boolean" ? g.enabled : Boolean(cfg.astrlink_guard && cfg.astrlink_guard.enabled);
-      const dlState = g.download_state || "idle";
-      const wState = g.worker_state || "stopped";
-      const installed = Boolean(g.model_installed);
+      const external = g.mode === "external";
+      const reachable = g.reachable !== false;
 
       const gAccent = el("guardAccentBar");
       const gConnBadge = el("guardConnBadge");
       const valStatus = el("valGuardStatus");
       const valDesc = el("valGuardDesc");
 
-      if (dlState === "downloading" || dlState === "preparing") {
-        const pct = g.download_progress ? g.download_progress.percent : 0;
-        if (valStatus) valStatus.textContent = dlState === "preparing" ? "准备环境" : "下载中";
-        if (valDesc) valDesc.textContent = (g.download_progress && g.download_progress.stage_message) || "模型下载中...";
-        if (gAccent) gAccent.style.setProperty("--cell-accent", "var(--amber-color)");
-        if (gConnBadge) { gConnBadge.className = "badge badge-warn"; gConnBadge.textContent = dlState === "preparing" ? "准备推理环境" : ("下载中 " + pct + "%"); }
-      } else if (enabled) {
-        if (wState === "starting") {
-          if (valStatus) valStatus.textContent = "启动中";
-          if (valDesc) valDesc.textContent = "正在加载本地 ONNX 模型...";
-          if (gAccent) gAccent.style.setProperty("--cell-accent", "var(--amber-color)");
-          if (gConnBadge) { gConnBadge.className = "badge badge-warn"; gConnBadge.textContent = "启动中..."; }
-        } else if (g.reachable) {
-          if (valStatus) valStatus.textContent = "在线";
-          if (valDesc) valDesc.textContent = (g.variant || "int8") + " · " + (g.latency_ms || 0) + " ms";
-          if (gAccent) gAccent.style.setProperty("--cell-accent", "var(--viz-success)");
-          if (gConnBadge) { gConnBadge.className = "badge badge-ok"; gConnBadge.textContent = "运行中 " + (g.latency_ms || 0) + "ms"; }
-        } else {
-          if (valStatus) valStatus.textContent = installed ? "未就绪" : "待下载";
-          if (valDesc) valDesc.textContent = g.error || (installed ? "等待启动" : "请先下载本地模型");
-          if (gAccent) gAccent.style.setProperty("--cell-accent", "var(--amber-color)");
-          if (gConnBadge) { gConnBadge.className = "badge badge-err"; gConnBadge.textContent = installed ? "未运行" : "模型未下载"; }
-        }
-      } else {
+      if (!enabled) {
         if (valStatus) valStatus.textContent = "未启用";
-        if (valDesc) valDesc.textContent = installed ? "模型已下载 · 可随时开启" : "点击前往下载并启用";
+        if (valDesc) valDesc.textContent = "识别人名、地址、账号与出生日期";
         if (gAccent) gAccent.style.setProperty("--cell-accent", "var(--text-quaternary)");
-        if (gConnBadge) {
-          gConnBadge.className = installed ? "badge badge-ok" : "badge";
-          gConnBadge.textContent = installed ? "已下载（未启用）" : "未下载";
-        }
+        if (gConnBadge) { gConnBadge.className = "badge"; gConnBadge.textContent = "未启用"; }
+      } else if (!external) {
+        if (valStatus) valStatus.textContent = "进程内在线";
+        if (valDesc) valDesc.textContent = "人名、地址、账号、出生日期";
+        if (gAccent) gAccent.style.setProperty("--cell-accent", "var(--viz-success)");
+        if (gConnBadge) { gConnBadge.className = "badge badge-ok"; gConnBadge.textContent = "进程内"; }
+      } else if (reachable) {
+        if (valStatus) valStatus.textContent = "外部在线";
+        if (valDesc) valDesc.textContent = (g.endpoint || "外部服务") + " · " + (g.latency_ms || 0) + " ms";
+        if (gAccent) gAccent.style.setProperty("--cell-accent", "var(--viz-success)");
+        if (gConnBadge) { gConnBadge.className = "badge badge-ok"; gConnBadge.textContent = "外部服务 " + (g.latency_ms || 0) + "ms"; }
+      } else {
+        if (valStatus) valStatus.textContent = "外部不可达";
+        if (valDesc) valDesc.textContent = g.error || "外部服务不可达，已自动放行";
+        if (gAccent) gAccent.style.setProperty("--cell-accent", "var(--amber-color)");
+        if (gConnBadge) { gConnBadge.className = "badge badge-err"; gConnBadge.textContent = "外部不可达"; }
       }
 
-      const summaryEl = el("guardModelSummary");
+      const summaryEl = el("guardEngineSummary");
       if (summaryEl) {
-        const modelText = installed ? ("INT8 模型已就绪 (" + formatBytes(g.model_size_bytes) + ")") : "模型尚未下载（约 39 MB）";
-        const rtText = g.runtime_detail ? (" · " + g.runtime_detail) : "";
-        summaryEl.textContent = modelText + rtText;
-      }
-
-      const progWrap = el("guardProgressWrap");
-      if (progWrap) {
-        const showProg = dlState === "downloading" || dlState === "preparing";
-        progWrap.hidden = !showProg;
-        if (showProg && g.download_progress) {
-          const p = g.download_progress;
-          el("guardProgressStage").textContent = p.stage_message || p.current_file || "正在处理...";
-          el("guardProgressBytes").textContent = p.total_bytes > 0
-            ? (formatBytes(p.downloaded_bytes) + " / " + formatBytes(p.total_bytes) + " (" + p.percent + "%)")
-            : (p.percent + "%");
-          el("guardProgressBar").style.width = Math.min(100, Math.max(0, p.percent || 0)) + "%";
-        }
+        if (!enabled) summaryEl.textContent = "识别在 CPA 进程内完成，可随时启用";
+        else if (!external) summaryEl.textContent = "运行于 CPA 进程内 · 置信度阈值 " + (g.threshold || (cfg.astrlink_guard && cfg.astrlink_guard.threshold) || 0.8);
+        else summaryEl.textContent = "外部服务 " + (g.endpoint || "未配置") + (reachable ? " · 在线" : " · 不可达");
       }
 
       const errBanner = el("guardErrorBanner");
       if (errBanner) {
-        const showErr = Boolean(g.error) && wState !== "starting" && dlState !== "downloading" && dlState !== "preparing";
+        const showErr = enabled && external && !reachable && Boolean(g.error);
         errBanner.hidden = !showErr;
         errBanner.textContent = showErr ? g.error : "";
-      }
-
-      const btnDL = el("btnDownloadGuard");
-      const btnCancel = el("btnCancelGuardDownload");
-      const btnDel = el("btnDeleteGuardModel");
-      const busy = dlState === "downloading" || dlState === "preparing";
-      if (btnDL) {
-        btnDL.hidden = busy;
-        btnDL.textContent = installed ? "重新下载" : "下载模型";
-      }
-      if (btnCancel) btnCancel.hidden = !busy;
-      if (btnDel) {
-        btnDel.hidden = !installed || busy;
-        btnDel.disabled = wState === "starting";
       }
 
       if (dashboardData) {
         dashboardData.guard = g;
         renderHeaderMeta(dashboardData.config || {}, dashboardData.stats || {}, dashboardData.rule_count || 0, dashboardData.vault_entries || 0, g);
       }
-      scheduleGuardPolling(g);
-    }
-
-    function scheduleGuardPolling(guard) {
-      if (guardPollTimer) {
-        clearTimeout(guardPollTimer);
-        guardPollTimer = null;
-      }
-      if (!guard) return;
-      const active = guard.download_state === "downloading" || guard.download_state === "preparing" || guard.worker_state === "starting";
-      if (!active) return;
-      guardPollTimer = setTimeout(() => {
-        pollGuardStatus().catch(() => {});
-      }, 1500);
-    }
-
-    async function pollGuardStatus() {
-      const g = await apiFetch(MGMT_BASE + "/guard/status?probe=1");
-      renderGuardPanel(g);
-    }
-
-    async function startGuardDownload() {
-      const btn = el("btnDownloadGuard");
-      if (btn) btn.disabled = true;
-      try {
-        const g = await apiFetch(MGMT_BASE + "/guard/download", { method: "POST" });
-        renderGuardPanel(g);
-        showToast("已开始下载 AstrLink Guard 本地模型", "success");
-      } catch (err) {
-        if (err.status !== 401) showToast("启动下载失败：" + err.message, "error");
-      } finally {
-        if (btn) btn.disabled = false;
-      }
-    }
-
-    async function cancelGuardDownload() {
-      try {
-        const g = await apiFetch(MGMT_BASE + "/guard/download/cancel", { method: "POST" });
-        renderGuardPanel(g);
-        showToast("已取消模型下载", "success");
-      } catch (err) {
-        if (err.status !== 401) showToast("取消失败：" + err.message, "error");
-      }
-    }
-
-    async function deleteGuardModel() {
-      const btn = el("btnDeleteGuardModel");
-      if (btn) btn.disabled = true;
-      try {
-        const g = await apiFetch(MGMT_BASE + "/guard/model/delete", { method: "POST" });
-        renderGuardPanel(g);
-        showToast("本地模型已删除", "success");
-      } catch (err) {
-        if (err.status !== 401) showToast("删除失败：" + err.message, "error");
-      } finally {
-        if (btn) btn.disabled = false;
-      }
     }
 
     // ---- Dashboard, History & Storage Rendering ----
-    function renderDashboard(data) {
+    function describeRuleSource(source) {
+      const src = String(source || "");
+      if (!src || src === "embedded") return "内嵌官方规则";
+      if (src.startsWith("synced:")) return "GitHub 同步规则";
+      if (src.startsWith("sidecar:")) return "插件目录旁路规则";
+      if (src.startsWith("config:")) return "自定义规则文件";
+      return src;
+    }
+
+    async function syncGitleaksRules() {
+      const btn = el("btnSyncRules");
+      if (!btn) return;
+      const label = btn.textContent;
+      btn.disabled = true;
+      btn.textContent = "同步中…";
+      try {
+        const res = await apiFetch(MGMT_BASE + "/rules/sync", { method: "POST" });
+        showToast("已同步 " + (res.rule_count || 0) + " 条规则", "success");
+        await loadDashboard();
+      } catch (err) {
+        showToast("同步失败：" + err.message, "error");
+      } finally {
+        btn.disabled = false;
+        btn.textContent = label;
+      }
+    }
+
+    function renderDashboard(data, silent) {
       dashboardData = data;
       el("pluginVersion").textContent = "v" + (data.version || "0.1.0");
 
@@ -2491,13 +2566,13 @@
 
       el("valRuleCount").textContent = String(data.rule_count || 0);
       const piiTag = cfg.redact_personal ? "PII 开启" : "PII 关闭";
-      el("valRuleDesc").textContent = (data.rule_source || "embedded") + " · " + piiTag;
-      el("gitleaksSourceHint").textContent = "当前来源：" + (data.rule_source || "embedded") + "（留空默认使用内嵌官方规则）";
+      el("valRuleDesc").textContent = describeRuleSource(data.rule_source) + " · " + piiTag;
+      el("gitleaksSourceHint").textContent = "当前来源：" + describeRuleSource(data.rule_source);
 
       el("valVaultCount").textContent = String(data.vault_entries || 0);
       el("valVaultDesc").textContent = "上限 " + (data.vault_max_entries || 10000).toLocaleString() + " 条 · 映射可恢复";
 
-      if (!isConfigDirty()) applyConfigToForm(cfg);
+      if (!silent && !isConfigDirty()) applyConfigToForm(cfg);
       renderGuardPanel(guard);
 
       historyEntries = Array.isArray(data.history) ? data.history : [];
@@ -2510,8 +2585,13 @@
 
     function renderHistoryTable(entries, totalCount) {
       const wrap = el("recentEventsWrap");
+      if (!wrap) return;
       const list = Array.isArray(entries) ? entries : [];
       el("recentCountBadge").textContent = String(totalCount != null ? totalCount : list.length);
+      const renderKey = JSON.stringify([list, totalCount, showHistoryOriginals]);
+      if (renderKey === historyRenderKey) return;
+      historyRenderKey = renderKey;
+      const prevScrollTop = wrap.scrollTop;
       if (!list.length) {
         wrap.innerHTML = '<div class="empty-state">暂无脱敏记录，发起 AI 请求后将自动按「原文 + 占位符」去重统计次数。</div>';
         return;
@@ -2539,17 +2619,41 @@
       });
       html += '</tbody></table>';
       wrap.innerHTML = html;
+      wrap.scrollTop = prevScrollTop;
     }
 
-    function copyHistoryField(idx, field) {
+    async function copyTextToClipboard(text) {
+      if (window.isSecureContext && navigator.clipboard && navigator.clipboard.writeText) {
+        try {
+          await navigator.clipboard.writeText(text);
+          return true;
+        } catch (_) { /* fall through to the selection-based fallback */ }
+      }
+      const ta = document.createElement("textarea");
+      ta.value = text;
+      ta.setAttribute("readonly", "");
+      ta.style.position = "fixed";
+      ta.style.top = "-1000px";
+      ta.style.opacity = "0";
+      document.body.appendChild(ta);
+      ta.select();
+      ta.setSelectionRange(0, ta.value.length);
+      let ok = false;
+      try { ok = document.execCommand("copy"); } catch (_) { ok = false; }
+      ta.remove();
+      return ok;
+    }
+
+    async function copyHistoryField(idx, field) {
       const entry = historyEntries[idx];
       if (!entry) return;
       const val = field === "ph" ? (entry.placeholder || "") : (entry.original || "");
       if (!val) return;
-      if (navigator.clipboard && navigator.clipboard.writeText) {
-        navigator.clipboard.writeText(val).then(() => showToast(field === "ph" ? "已复制占位符" : "已复制原文", "success"));
+      const ok = await copyTextToClipboard(val);
+      if (ok) {
+        showToast(field === "ph" ? "已复制占位符" : "已复制原文", "success");
       } else {
-        showToast(val, "success");
+        showToast("复制失败，请手动选中文本复制", "error");
       }
     }
 
@@ -2577,6 +2681,12 @@
     }
 
     async function clearHistory() {
+      const confirmed = await askConfirm({
+        title: "清空脱敏历史",
+        message: "将删除全部脱敏记录与统计展示，内存映射池不受影响。此操作不可撤销。",
+        confirmText: "清空历史"
+      });
+      if (!confirmed) return;
       try {
         const res = await apiFetch(MGMT_BASE + "/history/clear", { method: "POST" });
         historyEntries = [];
@@ -2709,6 +2819,12 @@
     }
 
     async function resetStats() {
+      const confirmed = await askConfirm({
+        title: "重置运行统计",
+        message: "将把累计扫描、脱敏、还原与命中统计归零，历史记录和内存映射池不受影响。",
+        confirmText: "重置统计"
+      });
+      if (!confirmed) return;
       try {
         await apiFetch(MGMT_BASE + "/stats/reset", { method: "POST" });
         await loadDashboard(false);
@@ -2719,6 +2835,12 @@
     }
 
     async function clearVault() {
+      const confirmed = await askConfirm({
+        title: "清空内存映射池",
+        message: "将删除全部原文与占位符映射。清空后，已有对话中的占位符无法再还原为原文，此操作不可撤销。",
+        confirmText: "清空映射"
+      });
+      if (!confirmed) return;
       try {
         await apiFetch(MGMT_BASE + "/vault/clear", { method: "POST" });
         await loadDashboard(false);
@@ -2740,9 +2862,14 @@
 
     // ---- Init ----
     window.addEventListener("resize", () => syncTabIndicator(true));
+    document.addEventListener("keydown", (e) => {
+      if (e.key === "Escape" && confirmResolver) resolveConfirm(false);
+    });
     document.addEventListener("DOMContentLoaded", () => {
       syncTabIndicator(true);
-      loadDashboard(false).catch(() => {});
+      applyOverviewLayout();
+      startOverviewAutoRefresh();
+      loadDashboard(true).catch(() => {});
     });
   </script>
 </body>

@@ -3,6 +3,7 @@ package plugin_test
 import (
 	"encoding/json"
 	"net/http"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -105,8 +106,31 @@ func TestRuntimeLifecycleAndManagementRPC(t *testing.T) {
 	if len(regRoutes.Resources) != 1 || regRoutes.Resources[0].Path != masking.PanelResourcePath {
 		t.Fatalf("unexpected management resources: %+v", regRoutes.Resources)
 	}
-	if len(regRoutes.Routes) < 12 {
-		t.Fatalf("expected all management routes registered, got %d", len(regRoutes.Routes))
+	routes := make(map[string]struct{}, len(regRoutes.Routes))
+	for _, route := range regRoutes.Routes {
+		routes[route.Method+" "+route.Path] = struct{}{}
+	}
+	expectedRoutes := []string{
+		"GET /v0/management/plugins/cpa-masking/status",
+		"GET /v0/management/plugins/cpa-masking/dashboard",
+		"GET /v0/management/plugins/cpa-masking/settings",
+		"PUT /v0/management/plugins/cpa-masking/settings",
+		"POST /v0/management/plugins/cpa-masking/preview",
+		"GET /v0/management/plugins/cpa-masking/history",
+		"POST /v0/management/plugins/cpa-masking/history/clear",
+		"GET /v0/management/plugins/cpa-masking/guard/status",
+		"POST /v0/management/plugins/cpa-masking/guard/health",
+		"POST /v0/management/plugins/cpa-masking/rules/sync",
+		"POST /v0/management/plugins/cpa-masking/stats/reset",
+		"POST /v0/management/plugins/cpa-masking/vault/clear",
+	}
+	for _, route := range expectedRoutes {
+		if _, ok := routes[route]; !ok {
+			t.Fatalf("missing management route %q in %+v", route, regRoutes.Routes)
+		}
+	}
+	if _, ok := routes["POST /v0/management/plugins/cpa-masking/guard/download"]; ok {
+		t.Fatal("guard download route must not be registered")
 	}
 
 	// 4. management.handle serves panel HTML, dashboard, settings, and preview.
@@ -189,14 +213,16 @@ func TestRuntimeLifecycleAndManagementRPC(t *testing.T) {
 		t.Fatalf("expected secret restored in response, got: %s", string(respRes.Body))
 	}
 
-	// 6. Invalid plugin.reconfigure rejects error and keeps existing config active.
+	// 6. Invalid config.json rejects reconfigure and keeps existing config active.
+	if err := os.WriteFile(masking.ConfigFilePath(dataDir), []byte(`{"config":{"action":"bogus"}}`), 0o600); err != nil {
+		t.Fatalf("write invalid config.json: %v", err)
+	}
 	badReconf := callRPC(t, rt, "plugin.reconfigure", map[string]any{
-		"config_yaml": []byte("data_dir: " + dataDir + "\ngitleaks_toml: missing-file.toml\n"),
+		"config_yaml": []byte("data_dir: " + dataDir + "\n"),
 	})
 	if badReconf.OK || badReconf.Error == nil || badReconf.Error.Code != "invalid_config" {
 		t.Fatalf("expected invalid_config on bad reconfigure, got: %+v", badReconf)
 	}
-
 	stillMasked := callRPC(t, rt, "request.intercept_before", masking.RequestInterceptRequest{
 		RequestID:    "rpc-2",
 		SourceFormat: "openai",
@@ -283,5 +309,79 @@ func TestRuntimeLifecycleAndManagementRPC(t *testing.T) {
 	}
 	if len(logs) == 0 {
 		t.Error("expected host.log callback to receive at least one log message")
+	}
+}
+
+func readSettingsConfig(t *testing.T, rt *plugin.Runtime) masking.Config {
+	t.Helper()
+	env := callRPC(t, rt, "management.handle", map[string]any{
+		"Method": http.MethodGet,
+		"Path":   masking.MgmtBase + "/settings",
+	})
+	if !env.OK {
+		t.Fatalf("GET settings failed: %+v", env.Error)
+	}
+	var resp struct {
+		StatusCode int    `json:"StatusCode"`
+		Body       []byte `json:"Body"`
+	}
+	if err := json.Unmarshal(env.Result, &resp); err != nil {
+		t.Fatalf("unmarshal settings response: %v", err)
+	}
+	var payload struct {
+		Config masking.Config `json:"config"`
+	}
+	if err := json.Unmarshal(resp.Body, &payload); err != nil {
+		t.Fatalf("unmarshal settings body: %v", err)
+	}
+	return payload.Config
+}
+
+func TestPanelSettingsPersistAcrossRestartAndYAMLIsIgnored(t *testing.T) {
+	dataDir := filepath.ToSlash(t.TempDir())
+	newRuntime := func() *plugin.Runtime {
+		return plugin.NewWithHost(func(string, []byte) ([]byte, error) {
+			return []byte(`{"ok":true,"result":{}}`), nil
+		})
+	}
+	register := func(rt *plugin.Runtime, cfgYAML []byte) {
+		if env := callRPC(t, rt, "plugin.register", map[string]any{"config_yaml": cfgYAML}); !env.OK {
+			t.Fatalf("plugin.register failed: %+v", env.Error)
+		}
+		if env := callRPC(t, rt, "management.register", map[string]any{"BasePath": "/v0/management"}); !env.OK {
+			t.Fatalf("management.register failed: %+v", env.Error)
+		}
+	}
+	hostYAML := []byte("data_dir: " + dataDir + "\nredact_secrets: false\nastrlink_guard:\n  enabled: true\n  threshold: 0.9\n")
+
+	rt1 := newRuntime()
+	register(rt1, hostYAML)
+	cfg := readSettingsConfig(t, rt1)
+	if cfg.AstrLinkGuard.Enabled {
+		t.Fatalf("expected host YAML guard fields to be ignored, got: %+v", cfg.AstrLinkGuard)
+	}
+	if !cfg.RedactSecrets {
+		t.Fatalf("expected host YAML behavior fields to be ignored, got: %+v", cfg)
+	}
+
+	cfg.AstrLinkGuard.Enabled = true
+	cfg.AstrLinkGuard.Threshold = 0.9
+	body, err := json.Marshal(cfg)
+	if err != nil {
+		t.Fatalf("marshal settings: %v", err)
+	}
+	if env := callRPC(t, rt1, "management.handle", map[string]any{
+		"Method": http.MethodPut,
+		"Path":   masking.MgmtBase + "/settings",
+		"Body":   body,
+	}); !env.OK {
+		t.Fatalf("PUT settings failed: %+v", env.Error)
+	}
+
+	rt2 := newRuntime()
+	register(rt2, []byte("data_dir: "+dataDir+"\nastrlink_guard:\n  enabled: false\n  threshold: 0.5\n"))
+	got := readSettingsConfig(t, rt2)
+	if !got.AstrLinkGuard.Enabled || got.AstrLinkGuard.Threshold != 0.9 {
+		t.Fatalf("expected config.json to survive restart and ignore host YAML, got: %+v", got.AstrLinkGuard)
 	}
 }

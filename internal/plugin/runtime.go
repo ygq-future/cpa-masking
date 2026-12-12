@@ -192,10 +192,8 @@ func (r *Runtime) Handle(method string, raw []byte) []byte {
 				{Method: http.MethodGet, Path: masking.MgmtBase + "/history"},
 				{Method: http.MethodPost, Path: masking.MgmtBase + "/history/clear"},
 				{Method: http.MethodGet, Path: masking.MgmtBase + "/guard/status"},
-				{Method: http.MethodPost, Path: masking.MgmtBase + "/guard/download"},
-				{Method: http.MethodPost, Path: masking.MgmtBase + "/guard/download/cancel"},
-				{Method: http.MethodPost, Path: masking.MgmtBase + "/guard/model/delete"},
 				{Method: http.MethodPost, Path: masking.MgmtBase + "/guard/health"},
+				{Method: http.MethodPost, Path: masking.MgmtBase + "/rules/sync"},
 				{Method: http.MethodPost, Path: masking.MgmtBase + "/stats/reset"},
 				{Method: http.MethodPost, Path: masking.MgmtBase + "/vault/clear"},
 			},
@@ -254,7 +252,7 @@ func (r *Runtime) handleLifecycle(method string, raw []byte) []byte {
 
 	switch method {
 	case "plugin.register":
-		svc, err := r.applyLifecycleConfig(raw, false)
+		svc, err := r.applyLifecycleConfig(raw)
 		if err != nil {
 			return Failure("invalid_config", err.Error(), 400)
 		}
@@ -270,7 +268,7 @@ func (r *Runtime) handleLifecycle(method string, raw []byte) []byte {
 		return success(registrationResult())
 
 	case "plugin.reconfigure":
-		svc, err := r.applyLifecycleConfig(raw, true)
+		svc, err := r.applyLifecycleConfig(raw)
 		if err != nil {
 			r.logFn()("error", fmt.Sprintf("cpa-masking rejected new config, keeping previous config: %v", err))
 			return Failure("invalid_config", err.Error(), 400)
@@ -300,44 +298,35 @@ func (r *Runtime) handleLifecycle(method string, raw []byte) []byte {
 	}
 }
 
-func (r *Runtime) applyLifecycleConfig(raw []byte, isReconfigure bool) (*masking.Service, error) {
+func (r *Runtime) applyLifecycleConfig(raw []byte) (*masking.Service, error) {
 	var lr lifecycleRequest
 	if len(raw) > 0 {
 		if err := json.Unmarshal(raw, &lr); err != nil {
 			return nil, err
 		}
 	}
-	dataDir, sectionYAML, hasExplicitFields, err := masking.ExtractPluginConfigYAML(lr.ConfigYAML)
+	dataDir, err := masking.ExtractPluginDataDir(lr.ConfigYAML)
 	if err != nil {
 		return nil, err
-	}
-	if dataDir == "" {
-		dataDir = masking.DefaultDataDir
 	}
 
 	r.mu.Lock()
 	svc := r.service
 	r.mu.Unlock()
 
-	var cfg masking.Config
-	if hasExplicitFields {
-		parsed, parseErr := masking.ParseConfig(sectionYAML)
-		if parseErr != nil {
-			return nil, parseErr
-		}
-		cfg = parsed
-	} else if svc != nil && (dataDir == svc.DataDir() || !isReconfigure) {
-		cfg = svc.Config()
-	} else {
-		loaded, _, exists, loadErr := masking.LoadConfigFile(masking.ConfigFilePath(dataDir))
-		if loadErr != nil {
-			r.logFn()("warn", fmt.Sprintf("cpa-masking failed to load %s, using defaults: %v", masking.ConfigFilePath(dataDir), loadErr))
-			cfg = masking.DefaultConfig()
-		} else if exists {
-			cfg = loaded
-		} else {
-			cfg = masking.DefaultConfig()
-		}
+	if dataDir == "" && svc != nil {
+		dataDir = svc.DataDir()
+	}
+	if dataDir == "" {
+		dataDir = masking.DefaultDataDir
+	}
+
+	cfg, _, exists, loadErr := masking.LoadConfigFile(masking.ConfigFilePath(dataDir))
+	if loadErr != nil {
+		return nil, fmt.Errorf("load %s: %w", masking.ConfigFilePath(dataDir), loadErr)
+	}
+	if !exists {
+		cfg = masking.DefaultConfig()
 	}
 
 	if svc == nil {

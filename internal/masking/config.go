@@ -4,8 +4,6 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
-
-	"gopkg.in/yaml.v3"
 )
 
 // ActionPolicy defines what to do when a sensitive value is detected.
@@ -19,22 +17,22 @@ const (
 
 // CustomRule defines a user-supplied prefix or regex redaction rule.
 type CustomRule struct {
-	Name    string `yaml:"name" json:"name"`
-	Type    string `yaml:"type" json:"type"`
-	Prefix  string `yaml:"prefix,omitempty" json:"prefix,omitempty"`
-	Pattern string `yaml:"pattern,omitempty" json:"pattern,omitempty"`
+	Name    string `json:"name"`
+	Type    string `json:"type"`
+	Prefix  string `json:"prefix,omitempty"`
+	Pattern string `json:"pattern,omitempty"`
 
 	compiled *regexp.Regexp
 }
 
-// AstrLinkGuardConfig configures optional local AstrLink Guard model scanning.
+// AstrLinkGuardConfig configures entity detection and the optional external /detect service.
 type AstrLinkGuardConfig struct {
-	Enabled    bool     `yaml:"enabled" json:"enabled"`
-	Endpoint   string   `yaml:"endpoint" json:"endpoint"`
-	Threshold  float64  `yaml:"threshold" json:"threshold"`
-	TimeoutMs  int      `yaml:"timeout_ms" json:"timeout_ms"`
-	FailOpen   bool     `yaml:"fail_open" json:"fail_open"`
-	SkipLabels []string `yaml:"skip_labels" json:"skip_labels"`
+	Enabled    bool     `json:"enabled"`
+	Endpoint   string   `json:"endpoint"`
+	Threshold  float64  `json:"threshold"`
+	TimeoutMs  int      `json:"timeout_ms"`
+	FailOpen   bool     `json:"fail_open"`
+	SkipLabels []string `json:"skip_labels"`
 }
 
 // ConfigField describes a plugin configuration field exposed in CPA Metadata.
@@ -45,23 +43,23 @@ type ConfigField struct {
 	Description string
 }
 
-// Config is the plugin configuration parsed from CLIProxyAPI's plugins.configs.<id>
+// Config is the plugin configuration persisted in data/cpa-masking/config.json
 // and updated from the control panel.
 type Config struct {
-	RedactSecrets       bool                `yaml:"redact_secrets" json:"redact_secrets"`
-	RedactPersonal      bool                `yaml:"redact_personal" json:"redact_personal"`
-	RedactPublicIP      bool                `yaml:"redact_public_ip" json:"redact_public_ip"`
-	CaseInsensitiveWord bool                `yaml:"case_insensitive_words" json:"case_insensitive_words"`
-	Action              ActionPolicy        `yaml:"action" json:"action"`
-	RedactWords         []string            `yaml:"redact_words" json:"redact_words"`
-	CustomRules         []CustomRule        `yaml:"custom_rules" json:"custom_rules"`
-	Allowlist           []string            `yaml:"allowlist" json:"allowlist"`
-	SkipModels          []string            `yaml:"skip_models" json:"skip_models"`
-	SkipFormats         []string            `yaml:"skip_formats" json:"skip_formats"`
-	PlaceholderKey      string              `yaml:"placeholder_key,omitempty" json:"placeholder_key,omitempty"`
-	VaultMaxEntries     int                 `yaml:"vault_max_entries" json:"vault_max_entries"`
-	GitleaksTOML        string              `yaml:"gitleaks_toml" json:"gitleaks_toml"`
-	AstrLinkGuard       AstrLinkGuardConfig `yaml:"astrlink_guard" json:"astrlink_guard"`
+	RedactSecrets       bool                `json:"redact_secrets"`
+	RedactPersonal      bool                `json:"redact_personal"`
+	RedactPublicIP      bool                `json:"redact_public_ip"`
+	CaseInsensitiveWord bool                `json:"case_insensitive_words"`
+	Action              ActionPolicy        `json:"action"`
+	RedactWords         []string            `json:"redact_words"`
+	CustomRules         []CustomRule        `json:"custom_rules"`
+	Allowlist           []string            `json:"allowlist"`
+	SkipModels          []string            `json:"skip_models"`
+	SkipFormats         []string            `json:"skip_formats"`
+	PlaceholderKey      string              `json:"placeholder_key,omitempty"`
+	VaultMaxEntries     int                 `json:"vault_max_entries"`
+	GitleaksTOML        string              `json:"gitleaks_toml"`
+	AstrLinkGuard       AstrLinkGuardConfig `json:"astrlink_guard"`
 }
 
 // DefaultConfig returns sensible Magpie-style defaults.
@@ -79,7 +77,7 @@ func DefaultConfig() Config {
 		VaultMaxEntries: 10000,
 		AstrLinkGuard: AstrLinkGuardConfig{
 			Enabled:    false,
-			Endpoint:   "http://127.0.0.1:8765/detect",
+			Endpoint:   "",
 			Threshold:  0.8,
 			TimeoutMs:  3000,
 			FailOpen:   true,
@@ -100,21 +98,10 @@ func (c Config) Clone() Config {
 	return out
 }
 
-// ConfigFields stays empty so CPA's host config drawer does not rewrite config.yaml;
-// all plugin configuration is managed via the control panel and persisted in data/cpa-masking/config.json.
+// ConfigFields stays empty: every behavior setting lives in
+// data/cpa-masking/config.json and is managed from the control panel.
 func ConfigFields() []ConfigField {
 	return nil
-}
-
-// ParseConfig parses and validates plugin YAML configuration.
-func ParseConfig(raw []byte) (Config, error) {
-	cfg := DefaultConfig()
-	if len(strings.TrimSpace(string(raw))) > 0 {
-		if err := yaml.Unmarshal(raw, &cfg); err != nil {
-			return cfg, fmt.Errorf("invalid config yaml: %w", err)
-		}
-	}
-	return ValidateConfig(cfg)
 }
 
 // ValidateConfig normalizes defaults, forces fail-open guard safety, and compiles custom rules.
@@ -134,8 +121,8 @@ func ValidateConfig(cfg Config) (Config, error) {
 
 	cfg.GitleaksTOML = strings.TrimSpace(cfg.GitleaksTOML)
 	cfg.AstrLinkGuard.Endpoint = strings.TrimSpace(cfg.AstrLinkGuard.Endpoint)
-	if cfg.AstrLinkGuard.Endpoint == "" {
-		cfg.AstrLinkGuard.Endpoint = "http://127.0.0.1:8765/detect"
+	if cfg.AstrLinkGuard.Endpoint == modelServerEndpoint {
+		cfg.AstrLinkGuard.Endpoint = ""
 	}
 	if cfg.AstrLinkGuard.Threshold <= 0 || cfg.AstrLinkGuard.Threshold > 1.0 {
 		cfg.AstrLinkGuard.Threshold = 0.8

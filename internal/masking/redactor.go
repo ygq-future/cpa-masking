@@ -94,6 +94,70 @@ var (
 	rePhoneCtx = regexp.MustCompile(`(?i)(?:order_id|trace|req|request_id|订单号|/users/|bytes|条|\$)\s*[:=]?\s*$`)
 )
 
+// emailFileExtensions recognizes filename tails that the address pattern can
+// absorb, e.g. "user@example.com-<id>.json".
+var emailFileExtensions = map[string]struct{}{
+	"7z": {}, "avi": {}, "bak": {}, "bash": {}, "bat": {}, "bin": {}, "bz2": {},
+	"c": {}, "cer": {}, "cfg": {}, "cmd": {}, "conf": {}, "cpp": {}, "crt": {},
+	"cs": {}, "css": {}, "csv": {}, "db": {}, "dll": {}, "dmg": {}, "doc": {},
+	"docx": {}, "dylib": {}, "env": {}, "exe": {}, "flac": {}, "gif": {}, "go": {},
+	"gz": {}, "h": {}, "hpp": {}, "htm": {}, "html": {}, "ico": {}, "ini": {},
+	"iso": {}, "java": {}, "jpeg": {}, "jpg": {}, "js": {}, "json": {}, "jsx": {},
+	"key": {}, "kt": {}, "lock": {}, "log": {}, "markdown": {}, "md": {}, "mjs": {},
+	"mkv": {}, "mov": {}, "mp3": {}, "mp4": {}, "p12": {}, "pdf": {}, "pem": {},
+	"pfx": {}, "php": {}, "png": {}, "ppt": {}, "pptx": {}, "ps1": {}, "py": {},
+	"rar": {}, "rb": {}, "rs": {}, "sh": {}, "so": {}, "sql": {}, "sqlite": {},
+	"svg": {}, "tar": {}, "tgz": {}, "tmp": {}, "toml": {}, "ts": {}, "tsv": {},
+	"tsx": {}, "txt": {}, "wav": {}, "webp": {}, "xls": {}, "xlsx": {}, "xml": {},
+	"xz": {}, "yaml": {}, "yml": {}, "zip": {}, "zsh": {},
+}
+
+// endEmailWithin reports where an address ends inside candidate, dropping a
+// filename fragment glued after its suffix ("...@gmail.com-<id>.json").
+func endEmailWithin(candidate string) int {
+	at := strings.LastIndexByte(candidate, '@')
+	if at < 0 {
+		return len(candidate)
+	}
+	domain := candidate[at+1:]
+	dot := strings.LastIndexByte(domain, '.')
+	if dot < 0 {
+		return len(candidate)
+	}
+	if _, ok := emailFileExtensions[strings.ToLower(domain[dot+1:])]; !ok {
+		return len(candidate)
+	}
+	if validEmailDomainTail(domain[:dot]) {
+		return at + 1 + dot
+	}
+	for i := range len(domain) {
+		if domain[i] == '-' && validEmailDomainTail(domain[:i]) {
+			return at + 1 + i
+		}
+	}
+	return len(candidate)
+}
+
+// validEmailDomainTail reports whether domain ends in a plausible top-level
+// label that can terminate an address after a filename fragment is removed.
+func validEmailDomainTail(domain string) bool {
+	dot := strings.LastIndexByte(domain, '.')
+	if dot < 0 || dot == len(domain)-1 {
+		return false
+	}
+	label := domain[dot+1:]
+	if len(label) < 2 || len(label) > 24 {
+		return false
+	}
+	for i := range len(label) {
+		c := label[i]
+		if (c < 'a' || c > 'z') && (c < 'A' || c > 'Z') {
+			return false
+		}
+	}
+	return true
+}
+
 // RedactText scans text, applies rules and optional AstrLink Guard, and returns masked text + detections.
 func (r *Redactor) RedactText(ctx context.Context, text string) (string, []Detection, error) {
 	masked, detections, _, _, err := r.redactWithDetails(ctx, text)
@@ -133,7 +197,7 @@ func (r *Redactor) redactWithDetails(ctx context.Context, text string) (string, 
 
 	if r.cfg.RedactPersonal {
 		for _, m := range reEmail.FindAllStringIndex(text, -1) {
-			spans = append(spans, Span{Start: m[0], End: m[1], Label: "EMAIL", Source: "rule:email", Score: 1.0})
+			spans = append(spans, Span{Start: m[0], End: m[0] + endEmailWithin(text[m[0]:m[1]]), Label: "EMAIL", Source: "rule:email", Score: 1.0})
 		}
 		for _, m := range reCNPhone.FindAllStringSubmatchIndex(text, -1) {
 			if len(m) >= 4 && m[2] >= 0 && hasASCIIAlnumBoundary(text, m[0], m[1]) {

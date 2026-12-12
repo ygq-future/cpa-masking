@@ -26,7 +26,7 @@ go run ./cmd/project update-rules
 | --- | --- |
 | `cmd/cpa-masking/` | CGO 动态库入口、原生导出与 C 缓冲区所有权 |
 | `internal/plugin/` | CPA ABI / JSON RPC 协议、生命周期与管理路由分派 |
-| `internal/masking/` | Gitleaks 引擎、PII 规则、内存 Vault、SSE 还原、AstrLink Guard 客户端、统计与管理面板 |
+| `internal/masking/` | Gitleaks 引擎、PII 规则、内存 Vault、SSE 还原、AstrLink Guard 进程内与外部实体识别、统计与管理面板 |
 | `cmd/project/` | Go 标准库编写的构建、质量门禁、打包与提交检查工具 |
 | `VERSION`、`version.go` | 产品版本唯一来源及 `//go:embed` 入口 |
 | `.github/workflows/` | GitHub Actions 5 平台 CI（`ci.yml`）与 6 目标打包发布流水线（`release.yml`） |
