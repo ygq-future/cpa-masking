@@ -49,6 +49,13 @@ func NewVault(secretKey string, maxEntries int) *Vault {
 	}
 }
 
+// VaultMapping describes a reversible placeholder-to-original pair.
+type VaultMapping struct {
+	Placeholder string
+	Label       string
+	Original    string
+}
+
 // Mask returns a deterministic placeholder for (label, original) and stores the
 // mapping in memory so it can be restored later.
 func (v *Vault) Mask(label, original string) string {
@@ -71,24 +78,60 @@ func (v *Vault) Mask(label, original string) string {
 		return existing
 	}
 
-	if len(v.order) >= v.maxEntries {
-		evictCount := max(v.maxEntries/10, 1)
-		for i := 0; i < evictCount && len(v.order) > 0; i++ {
-			oldPH := v.order[0]
-			v.order = v.order[1:]
-			if oldOrig, ok := v.toOriginal[oldPH]; ok {
-				delete(v.toOriginal, oldPH)
-				if oldLabel := extractLabel(oldPH); oldLabel != "" {
-					delete(v.toPlaceholder, oldLabel+"\x00"+oldOrig)
-				}
-			}
-		}
-	}
+	v.evictIfNeededLocked()
 
 	v.toOriginal[ph] = original
 	v.toPlaceholder[lookupKey] = ph
 	v.order = append(v.order, ph)
 	return ph
+}
+
+// Seed restores a persisted placeholder-to-original mapping into the vault.
+func (v *Vault) Seed(placeholder, label, original string) {
+	if placeholder == "" || original == "" || !isAlreadyPlaceholder(placeholder) {
+		return
+	}
+	canonical := canonicalizePlaceholder(placeholder)
+	if canonical == "" {
+		return
+	}
+	lbl := sanitizeLabel(label)
+	if lbl == "" || lbl == "SECRET" {
+		if extracted := extractLabel(canonical); extracted != "" {
+			lbl = extracted
+		}
+	}
+	lookupKey := lbl + "\x00" + original
+
+	v.mu.Lock()
+	defer v.mu.Unlock()
+
+	if _, exists := v.toOriginal[canonical]; exists {
+		return
+	}
+
+	v.evictIfNeededLocked()
+
+	v.toOriginal[canonical] = original
+	v.toPlaceholder[lookupKey] = canonical
+	v.order = append(v.order, canonical)
+}
+
+func (v *Vault) evictIfNeededLocked() {
+	if len(v.order) < v.maxEntries {
+		return
+	}
+	evictCount := max(v.maxEntries/10, 1)
+	for i := 0; i < evictCount && len(v.order) > 0; i++ {
+		oldPH := v.order[0]
+		v.order = v.order[1:]
+		if oldOrig, ok := v.toOriginal[oldPH]; ok {
+			delete(v.toOriginal, oldPH)
+			if oldLabel := extractLabel(oldPH); oldLabel != "" {
+				delete(v.toPlaceholder, oldLabel+"\x00"+oldOrig)
+			}
+		}
+	}
 }
 
 // Lookup returns the original value for a canonical placeholder.

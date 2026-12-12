@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 )
 
@@ -47,15 +48,18 @@ func (e *ManagementError) Error() string {
 
 // DashboardResponse is returned by GET /v0/management/plugins/cpa-masking/dashboard.
 type DashboardResponse struct {
-	Version         string        `json:"version"`
-	Config          Config        `json:"config"`
-	Fields          []ConfigField `json:"fields"`
-	RuleCount       int           `json:"rule_count"`
-	RuleSource      string        `json:"rule_source"`
-	VaultEntries    int           `json:"vault_entries"`
-	VaultMaxEntries int           `json:"vault_max_entries"`
-	Stats           StatsSnapshot `json:"stats"`
-	Guard           GuardHealth   `json:"guard"`
+	Version         string         `json:"version"`
+	Config          Config         `json:"config"`
+	Fields          []ConfigField  `json:"fields,omitempty"`
+	RuleCount       int            `json:"rule_count"`
+	RuleSource      string         `json:"rule_source"`
+	VaultEntries    int            `json:"vault_entries"`
+	VaultMaxEntries int            `json:"vault_max_entries"`
+	Stats           StatsSnapshot  `json:"stats"`
+	Guard           GuardStatus    `json:"guard"`
+	History         []HistoryEntry `json:"history"`
+	HistoryTotal    int            `json:"history_total"`
+	Storage         StorageSummary `json:"storage"`
 }
 
 // HandleManagement dispatches plugin-owned management and browser resource HTTP requests.
@@ -90,6 +94,7 @@ func (s *Service) HandleManagement(
 			"version":        pluginVersion,
 			"abi_version":    1,
 			"schema_version": 6,
+			"data_dir":       s.DataDir(),
 			"rule_count":     ruleCount,
 			"rule_source":    ruleSource,
 			"vault_entries":  s.VaultEntries(),
@@ -99,13 +104,9 @@ func (s *Service) HandleManagement(
 		cfg := s.Config()
 		ruleCount, ruleSource := s.RuleInfo()
 		checkGuard := cfg.AstrLinkGuard.Enabled || query.Get("check_guard") == "1" || strings.EqualFold(query.Get("check_guard"), "true")
-		guardHealth := GuardHealth{
-			Enabled:  cfg.AstrLinkGuard.Enabled,
-			Endpoint: cfg.AstrLinkGuard.Endpoint,
-		}
-		if checkGuard {
-			guardHealth = CheckGuardHealth(ctx, cfg.AstrLinkGuard)
-		}
+		guardStatus := s.GuardStatus(ctx, checkGuard)
+		histLimit := parsePositiveInt(query.Get("limit"), 100, 1000)
+		historyEntries, historyTotal := s.History(histLimit, query.Get("q"))
 		return jsonManagementResult(http.StatusOK, DashboardResponse{
 			Version:         pluginVersion,
 			Config:          cfg,
@@ -115,7 +116,10 @@ func (s *Service) HandleManagement(
 			VaultEntries:    s.VaultEntries(),
 			VaultMaxEntries: cfg.VaultMaxEntries,
 			Stats:           s.StatsSnapshot(),
-			Guard:           guardHealth,
+			Guard:           guardStatus,
+			History:         historyEntries,
+			HistoryTotal:    historyTotal,
+			Storage:         s.StorageSummary(),
 		})
 
 	case method == http.MethodGet && cleanPath == MgmtBase+"/settings":
@@ -148,6 +152,8 @@ func (s *Service) HandleManagement(
 			"config":      s.Config(),
 			"rule_count":  ruleCount,
 			"rule_source": ruleSource,
+			"guard":       s.GuardStatus(ctx, false),
+			"storage":     s.StorageSummary(),
 		})
 
 	case method == http.MethodPost && cleanPath == MgmtBase+"/preview":
@@ -172,6 +178,48 @@ func (s *Service) HandleManagement(
 		}
 		return jsonManagementResult(http.StatusOK, res)
 
+	case method == http.MethodGet && cleanPath == MgmtBase+"/history":
+		histLimit := parsePositiveInt(query.Get("limit"), 100, 1000)
+		entries, total := s.History(histLimit, query.Get("q"))
+		return jsonManagementResult(http.StatusOK, map[string]any{
+			"entries": entries,
+			"total":   total,
+			"storage": s.StorageSummary(),
+		})
+
+	case method == http.MethodPost && cleanPath == MgmtBase+"/history/clear":
+		if err := s.ClearHistory(); err != nil {
+			return ManagementResult{}, &ManagementError{
+				Code:       "history_clear_failed",
+				Message:    err.Error(),
+				HTTPStatus: http.StatusInternalServerError,
+			}
+		}
+		return jsonManagementResult(http.StatusOK, map[string]any{
+			"ok":      true,
+			"storage": s.StorageSummary(),
+		})
+
+	case method == http.MethodGet && cleanPath == MgmtBase+"/guard/status":
+		probe := query.Get("probe") == "1" || strings.EqualFold(query.Get("probe"), "true")
+		return jsonManagementResult(http.StatusOK, s.GuardStatus(ctx, probe))
+
+	case method == http.MethodPost && cleanPath == MgmtBase+"/guard/download":
+		return jsonManagementResult(http.StatusOK, s.StartGuardDownload())
+
+	case method == http.MethodPost && cleanPath == MgmtBase+"/guard/download/cancel":
+		return jsonManagementResult(http.StatusOK, s.CancelGuardDownload())
+
+	case method == http.MethodPost && cleanPath == MgmtBase+"/guard/model/delete":
+		if err := s.DeleteGuardModel(); err != nil {
+			return ManagementResult{}, &ManagementError{
+				Code:       "guard_delete_failed",
+				Message:    err.Error(),
+				HTTPStatus: http.StatusInternalServerError,
+			}
+		}
+		return jsonManagementResult(http.StatusOK, s.GuardStatus(ctx, false))
+
 	case method == http.MethodPost && cleanPath == MgmtBase+"/guard/health":
 		cfg := s.Config().AstrLinkGuard
 		if len(body) > 0 {
@@ -193,11 +241,17 @@ func (s *Service) HandleManagement(
 				cfg.TimeoutMs = req.TimeoutMs
 			}
 		}
+		if strings.TrimSpace(cfg.Endpoint) == "" || strings.TrimSpace(cfg.Endpoint) == defaultGuardEndpoint {
+			return jsonManagementResult(http.StatusOK, s.GuardStatus(ctx, true))
+		}
 		return jsonManagementResult(http.StatusOK, CheckGuardHealth(ctx, cfg))
 
 	case method == http.MethodPost && cleanPath == MgmtBase+"/stats/reset":
 		s.ResetStats()
-		return jsonManagementResult(http.StatusOK, map[string]any{"ok": true})
+		return jsonManagementResult(http.StatusOK, map[string]any{
+			"ok":      true,
+			"storage": s.StorageSummary(),
+		})
 
 	case method == http.MethodPost && cleanPath == MgmtBase+"/vault/clear":
 		s.ClearVault()
@@ -213,6 +267,18 @@ func (s *Service) HandleManagement(
 			HTTPStatus: http.StatusNotFound,
 		}
 	}
+}
+
+func parsePositiveInt(raw string, fallback, maxVal int) int {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return fallback
+	}
+	v, err := strconv.Atoi(trimmed)
+	if err != nil || v <= 0 {
+		return fallback
+	}
+	return min(v, maxVal)
 }
 
 func isPluginResourcePanelPath(cleanPath string) bool {

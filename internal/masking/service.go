@@ -118,23 +118,33 @@ type streamRestoreState struct {
 	pending string
 }
 
-// Service coordinates request redaction, response/SSE restoration, config updates, and stats.
+// Service coordinates request redaction, response/SSE restoration, config persistence,
+// deduplicated history, stats, and AstrLink Guard lifecycle.
 type Service struct {
 	mu          sync.RWMutex
 	cfg         Config
 	pluginDir   string
+	dataDir     string
+	vaultKey    string
 	ruleCount   int
 	ruleSource  string
 	gitleaks    *GitleaksEngine
 	vault       *Vault
+	history     *HistoryStore
+	guardMgr    *GuardManager
 	redactor    *Redactor
 	stats       *Stats
 	streamState map[string]*streamRestoreState
 	logFn       func(level, msg string)
 }
 
-// NewService constructs a Service resolving Gitleaks rules from pluginDir.
+// NewService constructs a Service without a persistent data directory (used by unit harnesses).
 func NewService(cfg Config, pluginDir string, logFn func(level, msg string)) (*Service, error) {
+	return NewServiceWithDataDir(cfg, pluginDir, "", logFn)
+}
+
+// NewServiceWithDataDir constructs a Service backed by persistent storage in dataDir.
+func NewServiceWithDataDir(cfg Config, pluginDir, dataDir string, logFn func(level, msg string)) (*Service, error) {
 	normalized, err := ValidateConfig(cfg)
 	if err != nil {
 		return nil, err
@@ -143,75 +153,304 @@ func NewService(cfg Config, pluginDir string, logFn func(level, msg string)) (*S
 	if err != nil {
 		return nil, err
 	}
-	vault := NewVault(normalized.PlaceholderKey, normalized.VaultMaxEntries)
-	guard := NewAstrLinkGuardClient(normalized.AstrLinkGuard)
+
+	trimmedDataDir := strings.TrimSpace(dataDir)
+	vaultKey := strings.TrimSpace(normalized.PlaceholderKey)
+	if trimmedDataDir != "" && vaultKey == "" {
+		if _, existingKey, exists, loadErr := LoadConfigFile(ConfigFilePath(trimmedDataDir)); loadErr == nil && exists && existingKey != "" {
+			vaultKey = existingKey
+		}
+	}
+	if vaultKey == "" {
+		vaultKey = generateVaultKey()
+	}
+
+	vault := NewVault(vaultKey, normalized.VaultMaxEntries)
+	history, histErr := NewHistoryStore(HistoryFilePath(trimmedDataDir), MaxHistoryFileBytes)
+	if histErr != nil && logFn != nil {
+		logFn("warn", fmt.Sprintf("cpa-masking failed to load history: %v", histErr))
+	}
+	for _, m := range history.AllMappings() {
+		vault.Seed(m.Placeholder, m.Label, m.Original)
+	}
+
+	stats := NewStats()
+	if trimmedDataDir != "" {
+		if snap, exists, statsErr := LoadStatsFile(StatsFilePath(trimmedDataDir)); statsErr != nil {
+			if logFn != nil {
+				logFn("warn", fmt.Sprintf("cpa-masking failed to load stats: %v", statsErr))
+			}
+		} else if exists {
+			stats.LoadSnapshot(snap)
+		}
+	}
+
+	guardMgr := NewGuardManager(ModelsDirPath(trimmedDataDir), logFn)
+	guardClient := buildGuardClient(normalized.AstrLinkGuard, guardMgr)
+
+	storedCfg := normalized.Clone()
+	storedCfg.PlaceholderKey = ""
+	if trimmedDataDir != "" {
+		if saveErr := SaveConfigFile(ConfigFilePath(trimmedDataDir), storedCfg, vaultKey); saveErr != nil {
+			guardMgr.Close()
+			return nil, saveErr
+		}
+	}
+
 	s := &Service{
-		cfg:         normalized,
+		cfg:         storedCfg,
 		pluginDir:   pluginDir,
+		dataDir:     trimmedDataDir,
+		vaultKey:    vaultKey,
 		ruleCount:   eng.RuleCount(),
 		ruleSource:  src,
 		gitleaks:    eng,
 		vault:       vault,
-		redactor:    NewRedactor(normalized, vault, guard, eng),
-		stats:       NewStats(),
+		history:     history,
+		guardMgr:    guardMgr,
+		redactor:    NewRedactor(storedCfg, vault, guardClient, eng),
+		stats:       stats,
 		streamState: make(map[string]*streamRestoreState),
 		logFn:       logFn,
 	}
+	guardMgr.SyncEnabled(storedCfg.AstrLinkGuard.Enabled)
 	s.logf("info", "cpa-masking loaded %d gitleaks rule(s) from %s", s.ruleCount, src)
 	return s, nil
 }
 
+func buildGuardClient(cfg AstrLinkGuardConfig, guardMgr *GuardManager) *AstrLinkGuardClient {
+	ep := strings.TrimSpace(cfg.Endpoint)
+	if ep != "" && ep != defaultGuardEndpoint {
+		if guardMgr != nil {
+			guardMgr.SetExternalEndpoint(ep)
+		}
+		return NewAstrLinkGuardClient(cfg)
+	}
+	if guardMgr != nil {
+		guardMgr.SetExternalEndpoint("")
+		return NewAstrLinkGuardClientWithResolver(cfg, guardMgr.LiveEndpoint)
+	}
+	return NewAstrLinkGuardClient(cfg)
+}
+
 // Reconfigure validates and compiles updated configuration before swapping active state.
 func (s *Service) Reconfigure(cfg Config, pluginDir string) error {
+	return s.ReconfigureWithDataDir(cfg, pluginDir, "")
+}
+
+// ReconfigureWithDataDir validates and applies updated configuration and optionally switches dataDir.
+func (s *Service) ReconfigureWithDataDir(cfg Config, pluginDir, dataDir string) error {
 	normalized, err := ValidateConfig(cfg)
 	if err != nil {
 		return err
 	}
+
+	s.mu.RLock()
+	curPluginDir := s.pluginDir
+	curDataDir := s.dataDir
+	curVaultKey := s.vaultKey
+	s.mu.RUnlock()
+
 	if pluginDir == "" {
-		s.mu.RLock()
-		pluginDir = s.pluginDir
-		s.mu.RUnlock()
+		pluginDir = curPluginDir
 	}
+	trimmedDataDir := strings.TrimSpace(dataDir)
+	if trimmedDataDir == "" {
+		trimmedDataDir = curDataDir
+	}
+
 	eng, src, err := LoadGitleaksEngine(normalized.GitleaksTOML, pluginDir)
 	if err != nil {
 		return err
 	}
-	guard := NewAstrLinkGuardClient(normalized.AstrLinkGuard)
+
+	var nextHistory *HistoryStore
+	var nextStats *Stats
+	var nextGuardMgr *GuardManager
+	var oldGuardMgr *GuardManager
+
+	effectiveKey := strings.TrimSpace(normalized.PlaceholderKey)
+	if effectiveKey == "" {
+		effectiveKey = curVaultKey
+	}
+
+	switchingDataDir := trimmedDataDir != "" && trimmedDataDir != curDataDir
+	if switchingDataDir {
+		if effectiveKey == "" {
+			if _, existingKey, exists, loadErr := LoadConfigFile(ConfigFilePath(trimmedDataDir)); loadErr == nil && exists {
+				effectiveKey = existingKey
+			}
+		}
+		if effectiveKey == "" {
+			effectiveKey = generateVaultKey()
+		}
+		var histErr error
+		nextHistory, histErr = NewHistoryStore(HistoryFilePath(trimmedDataDir), MaxHistoryFileBytes)
+		if histErr != nil {
+			s.logf("warn", "cpa-masking failed to load history from %s: %v", trimmedDataDir, histErr)
+		}
+		nextStats = NewStats()
+		if snap, exists, statsErr := LoadStatsFile(StatsFilePath(trimmedDataDir)); statsErr == nil && exists {
+			nextStats.LoadSnapshot(snap)
+		}
+		nextGuardMgr = NewGuardManager(ModelsDirPath(trimmedDataDir), s.logFn)
+	} else if effectiveKey == "" {
+		effectiveKey = generateVaultKey()
+	}
+
+	storedCfg := normalized.Clone()
+	storedCfg.PlaceholderKey = ""
+	if trimmedDataDir != "" {
+		if saveErr := SaveConfigFile(ConfigFilePath(trimmedDataDir), storedCfg, effectiveKey); saveErr != nil {
+			if nextGuardMgr != nil {
+				nextGuardMgr.Close()
+			}
+			return saveErr
+		}
+	}
 
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if pluginDir != "" {
 		s.pluginDir = pluginDir
 	}
-	if normalized.PlaceholderKey == "" && s.cfg.PlaceholderKey != "" {
-		normalized.PlaceholderKey = s.cfg.PlaceholderKey
+	if switchingDataDir {
+		oldGuardMgr = s.guardMgr
+		s.dataDir = trimmedDataDir
+		s.vaultKey = effectiveKey
+		s.history = nextHistory
+		s.stats = nextStats
+		s.guardMgr = nextGuardMgr
+		s.vault = NewVault(effectiveKey, storedCfg.VaultMaxEntries)
+		for _, m := range nextHistory.AllMappings() {
+			s.vault.Seed(m.Placeholder, m.Label, m.Original)
+		}
+	} else if effectiveKey != "" {
+		s.vaultKey = effectiveKey
 	}
-	s.cfg = normalized
+
+	guardMgr := s.guardMgr
+	guardClient := buildGuardClient(storedCfg.AstrLinkGuard, guardMgr)
+	s.cfg = storedCfg
 	s.ruleCount = eng.RuleCount()
 	s.ruleSource = src
 	s.gitleaks = eng
-	s.redactor = NewRedactor(normalized, s.vault, guard, eng)
-	s.logf("info", "cpa-masking configured with %d gitleaks rule(s) from %s", s.ruleCount, src)
+	s.redactor = NewRedactor(storedCfg, s.vault, guardClient, eng)
+	s.mu.Unlock()
+
+	if oldGuardMgr != nil {
+		oldGuardMgr.Close()
+	}
+	if guardMgr != nil {
+		guardMgr.SyncEnabled(storedCfg.AstrLinkGuard.Enabled)
+	}
+	s.logf("info", "cpa-masking configured with %d gitleaks rule(s) from %s", eng.RuleCount(), src)
 	return nil
 }
 
-// UpdateConfig validates and applies a new Config using the existing pluginDir.
-func (s *Service) UpdateConfig(cfg Config) error {
-	return s.Reconfigure(cfg, "")
+// Close releases the managed AstrLink Guard worker and flushes pending statistics.
+func (s *Service) Close() {
+	if s == nil {
+		return
+	}
+	s.mu.RLock()
+	guardMgr := s.guardMgr
+	s.mu.RUnlock()
+	if guardMgr != nil {
+		guardMgr.Close()
+	}
+	s.saveStatsIfDirty()
 }
 
-// Config returns a copy of the active configuration.
+// UpdateConfig validates and applies a new Config using the existing pluginDir and dataDir.
+func (s *Service) UpdateConfig(cfg Config) error {
+	return s.ReconfigureWithDataDir(cfg, "", "")
+}
+
+// Config returns a copy of the active configuration with guaranteed non-nil slices.
 func (s *Service) Config() Config {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	cfg := s.cfg
-	cfg.RedactWords = append([]string(nil), s.cfg.RedactWords...)
-	cfg.Allowlist = append([]string(nil), s.cfg.Allowlist...)
-	cfg.SkipModels = append([]string(nil), s.cfg.SkipModels...)
-	cfg.SkipFormats = append([]string(nil), s.cfg.SkipFormats...)
-	cfg.CustomRules = append([]CustomRule(nil), s.cfg.CustomRules...)
-	cfg.AstrLinkGuard.SkipLabels = append([]string(nil), s.cfg.AstrLinkGuard.SkipLabels...)
+	cfg := s.cfg.Clone()
+	cfg.PlaceholderKey = ""
 	return cfg
+}
+
+// DataDir returns the configured persistent data directory (empty when running in-memory).
+func (s *Service) DataDir() string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.dataDir
+}
+
+// StorageSummary inspects persistent files in the plugin data directory.
+func (s *Service) StorageSummary() StorageSummary {
+	return ProbeStorage(s.DataDir())
+}
+
+// History returns deduplicated masking history entries matching query.
+func (s *Service) History(limit int, query string) ([]HistoryEntry, int) {
+	s.mu.RLock()
+	history := s.history
+	s.mu.RUnlock()
+	if history == nil {
+		return []HistoryEntry{}, 0
+	}
+	return history.Entries(limit, query)
+}
+
+// ClearHistory deletes all persisted masking history entries.
+func (s *Service) ClearHistory() error {
+	s.mu.RLock()
+	history := s.history
+	s.mu.RUnlock()
+	if history == nil {
+		return nil
+	}
+	return history.Clear()
+}
+
+// GuardStatus reports AstrLink Guard model installation, download progress, and worker health.
+func (s *Service) GuardStatus(ctx context.Context, probe bool) GuardStatus {
+	s.mu.RLock()
+	guardMgr := s.guardMgr
+	s.mu.RUnlock()
+	if guardMgr == nil {
+		return GuardStatus{DownloadState: "idle", WorkerState: "stopped"}
+	}
+	return guardMgr.Status(ctx, probe)
+}
+
+// StartGuardDownload begins asynchronous download of the AstrLink Guard INT8 model.
+func (s *Service) StartGuardDownload() GuardStatus {
+	s.mu.RLock()
+	guardMgr := s.guardMgr
+	s.mu.RUnlock()
+	if guardMgr == nil {
+		return GuardStatus{DownloadState: "error", Error: "guard manager unavailable"}
+	}
+	return guardMgr.StartDownload()
+}
+
+// CancelGuardDownload cancels an active AstrLink Guard model download.
+func (s *Service) CancelGuardDownload() GuardStatus {
+	s.mu.RLock()
+	guardMgr := s.guardMgr
+	s.mu.RUnlock()
+	if guardMgr == nil {
+		return GuardStatus{DownloadState: "idle", WorkerState: "stopped"}
+	}
+	return guardMgr.CancelDownload()
+}
+
+// DeleteGuardModel removes downloaded AstrLink Guard model files and stops any active worker.
+func (s *Service) DeleteGuardModel() error {
+	s.mu.RLock()
+	guardMgr := s.guardMgr
+	s.mu.RUnlock()
+	if guardMgr == nil {
+		return nil
+	}
+	return guardMgr.DeleteModel()
 }
 
 // RuleInfo returns the compiled Gitleaks rule count and source description.
@@ -236,9 +475,25 @@ func (s *Service) StatsSnapshot() StatsSnapshot {
 	return s.stats.Snapshot()
 }
 
-// ResetStats clears runtime statistics.
+// ResetStats clears runtime statistics and updates stats.json when configured.
 func (s *Service) ResetStats() {
 	s.stats.Reset()
+	s.saveStatsIfDirty()
+}
+
+func (s *Service) saveStatsIfDirty() {
+	s.mu.RLock()
+	dataDir := s.dataDir
+	stats := s.stats
+	s.mu.RUnlock()
+	if dataDir == "" || stats == nil || !stats.Dirty() {
+		return
+	}
+	if err := SaveStatsFile(StatsFilePath(dataDir), stats.Snapshot()); err != nil {
+		s.logf("warn", "cpa-masking failed to save stats: %v", err)
+		return
+	}
+	stats.MarkClean()
 }
 
 // Preview runs redaction and restoration on sample text using an isolated temporary vault.
@@ -247,6 +502,7 @@ func (s *Service) Preview(ctx context.Context, text string, overrideCfg *Config)
 	cfg := s.cfg
 	pluginDir := s.pluginDir
 	eng := s.gitleaks
+	guardMgr := s.guardMgr
 	s.mu.RUnlock()
 
 	if overrideCfg != nil {
@@ -265,7 +521,14 @@ func (s *Service) Preview(ctx context.Context, text string, overrideCfg *Config)
 	}
 
 	tmpVault := NewVault(cfg.PlaceholderKey, cfg.VaultMaxEntries)
-	tmpGuard := NewAstrLinkGuardClient(cfg.AstrLinkGuard)
+	var tmpGuard *AstrLinkGuardClient
+	if ep := strings.TrimSpace(cfg.AstrLinkGuard.Endpoint); ep != "" && ep != defaultGuardEndpoint {
+		tmpGuard = NewAstrLinkGuardClient(cfg.AstrLinkGuard)
+	} else if guardMgr != nil {
+		tmpGuard = NewAstrLinkGuardClientWithResolver(cfg.AstrLinkGuard, guardMgr.LiveEndpoint)
+	} else {
+		tmpGuard = NewAstrLinkGuardClient(cfg.AstrLinkGuard)
+	}
 	tmpRedactor := NewRedactor(cfg, tmpVault, tmpGuard, eng)
 
 	masked, detections, guardErr, err := tmpRedactor.redactWithMeta(ctx, text)
@@ -316,6 +579,7 @@ func (s *Service) InterceptRequest(ctx context.Context, req RequestInterceptRequ
 	s.mu.RLock()
 	cfg := s.cfg
 	redactor := s.redactor
+	history := s.history
 	s.mu.RUnlock()
 
 	if len(req.Body) == 0 || s.shouldSkip(cfg, req.Model, req.SourceFormat) {
@@ -332,16 +596,18 @@ func (s *Service) InterceptRequest(ctx context.Context, req RequestInterceptRequ
 	}
 
 	var allDetections []Detection
+	var allItems []RedactedItem
 	var redactedPaths []string
 	modified := false
 
 	redactString := func(path, val string) (string, error) {
-		out, dets, err := redactor.RedactText(ctx, val)
+		out, dets, items, _, err := redactor.redactWithDetails(ctx, val)
 		if err != nil {
 			return val, err
 		}
 		if len(dets) > 0 {
 			allDetections = append(allDetections, dets...)
+			allItems = append(allItems, items...)
 			redactedPaths = append(redactedPaths, path)
 			if out != val {
 				modified = true
@@ -351,18 +617,35 @@ func (s *Service) InterceptRequest(ctx context.Context, req RequestInterceptRequ
 	}
 
 	if err := walkAndRedactRequest(root, redactString); err != nil {
-		return buildTerminatedJSONResponse(
-			http.StatusServiceUnavailable,
-			"privacy_guard_unavailable",
-			"cpa-masking held this request back because astrlink_guard is unavailable: "+err.Error(),
-		)
+		s.saveStatsIfDirty()
+		return RequestInterceptResponse{}, err
 	}
 
 	if len(allDetections) == 0 {
+		s.saveStatsIfDirty()
 		return RequestInterceptResponse{}, nil
 	}
 
 	s.stats.RecordDetections(req.RequestID, req.Model, req.SourceFormat, cfg.Action, allDetections, redactedPaths)
+	s.saveStatsIfDirty()
+
+	if history != nil && len(allItems) > 0 {
+		histInputs := make([]HistoryRecordInput, 0, len(allItems))
+		for _, item := range allItems {
+			histInputs = append(histInputs, HistoryRecordInput{
+				Original:    item.Original,
+				Placeholder: item.Placeholder,
+				Label:       item.Label,
+				Source:      item.Source,
+				Action:      string(cfg.Action),
+				Model:       req.Model,
+				Format:      req.SourceFormat,
+			})
+		}
+		if err := history.Record(histInputs); err != nil {
+			s.logf("warn", "cpa-masking failed to save history: %v", err)
+		}
+	}
 
 	switch cfg.Action {
 	case ActionBlock:
@@ -433,6 +716,7 @@ func (s *Service) InterceptResponse(_ context.Context, req ResponseInterceptRequ
 		return ResponseInterceptResponse{}, nil
 	}
 	s.stats.RecordRestore(count)
+	s.saveStatsIfDirty()
 	s.logf("info", "masking restored %d placeholder(s) in response %s", count, req.RequestID)
 	return ResponseInterceptResponse{Body: restored}, nil
 }
@@ -450,6 +734,7 @@ func (s *Service) InterceptStreamChunk(_ context.Context, req StreamChunkInterce
 	out, restoredCount, changed := s.restoreSSEChunk(st, req.Body)
 	if restoredCount > 0 {
 		s.stats.RecordRestore(restoredCount)
+		s.saveStatsIfDirty()
 	}
 	if !changed {
 		return StreamChunkInterceptResponse{}, nil

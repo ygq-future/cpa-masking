@@ -11,7 +11,7 @@ import (
 	"sync"
 	"unsafe"
 
-	"cpa-plugin-masking/internal/plugin"
+	"cpa-masking/internal/plugin"
 )
 
 var (

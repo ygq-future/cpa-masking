@@ -10,8 +10,8 @@ import (
 	"net/url"
 	"sync"
 
-	cpamasking "cpa-plugin-masking"
-	"cpa-plugin-masking/internal/masking"
+	cpamasking "cpa-masking"
+	"cpa-masking/internal/masking"
 )
 
 const (
@@ -30,7 +30,7 @@ type metadata struct {
 	Version          string
 	Author           string
 	GitHubRepository string
-	ConfigFields     []masking.ConfigField
+	ConfigFields     []masking.ConfigField `json:"ConfigFields,omitempty"`
 }
 
 type registration struct {
@@ -189,6 +189,12 @@ func (r *Runtime) Handle(method string, raw []byte) []byte {
 				{Method: http.MethodGet, Path: masking.MgmtBase + "/settings"},
 				{Method: http.MethodPut, Path: masking.MgmtBase + "/settings"},
 				{Method: http.MethodPost, Path: masking.MgmtBase + "/preview"},
+				{Method: http.MethodGet, Path: masking.MgmtBase + "/history"},
+				{Method: http.MethodPost, Path: masking.MgmtBase + "/history/clear"},
+				{Method: http.MethodGet, Path: masking.MgmtBase + "/guard/status"},
+				{Method: http.MethodPost, Path: masking.MgmtBase + "/guard/download"},
+				{Method: http.MethodPost, Path: masking.MgmtBase + "/guard/download/cancel"},
+				{Method: http.MethodPost, Path: masking.MgmtBase + "/guard/model/delete"},
 				{Method: http.MethodPost, Path: masking.MgmtBase + "/guard/health"},
 				{Method: http.MethodPost, Path: masking.MgmtBase + "/stats/reset"},
 				{Method: http.MethodPost, Path: masking.MgmtBase + "/vault/clear"},
@@ -248,24 +254,7 @@ func (r *Runtime) handleLifecycle(method string, raw []byte) []byte {
 
 	switch method {
 	case "plugin.register":
-		var lr lifecycleRequest
-		if len(raw) > 0 {
-			if err := json.Unmarshal(raw, &lr); err != nil {
-				return Failure("invalid_request", err.Error(), 400)
-			}
-		}
-		cfg, err := masking.ParseConfig(lr.ConfigYAML)
-		if err != nil {
-			return Failure("invalid_config", err.Error(), 400)
-		}
-		r.mu.Lock()
-		svc := r.service
-		r.mu.Unlock()
-		if svc == nil {
-			svc, err = masking.NewService(cfg, lr.PluginDir, r.logFn())
-		} else {
-			err = svc.Reconfigure(cfg, lr.PluginDir)
-		}
+		svc, err := r.applyLifecycleConfig(raw, false)
 		if err != nil {
 			return Failure("invalid_config", err.Error(), 400)
 		}
@@ -281,25 +270,7 @@ func (r *Runtime) handleLifecycle(method string, raw []byte) []byte {
 		return success(registrationResult())
 
 	case "plugin.reconfigure":
-		var lr lifecycleRequest
-		if len(raw) > 0 {
-			if err := json.Unmarshal(raw, &lr); err != nil {
-				return Failure("invalid_request", err.Error(), 400)
-			}
-		}
-		cfg, err := masking.ParseConfig(lr.ConfigYAML)
-		if err != nil {
-			r.logFn()("error", fmt.Sprintf("cpa-masking rejected new config, keeping previous config: %v", err))
-			return Failure("invalid_config", err.Error(), 400)
-		}
-		r.mu.Lock()
-		svc := r.service
-		r.mu.Unlock()
-		if svc == nil {
-			svc, err = masking.NewService(cfg, lr.PluginDir, r.logFn())
-		} else {
-			err = svc.Reconfigure(cfg, lr.PluginDir)
-		}
+		svc, err := r.applyLifecycleConfig(raw, true)
 		if err != nil {
 			r.logFn()("error", fmt.Sprintf("cpa-masking rejected new config, keeping previous config: %v", err))
 			return Failure("invalid_config", err.Error(), 400)
@@ -329,17 +300,71 @@ func (r *Runtime) handleLifecycle(method string, raw []byte) []byte {
 	}
 }
 
-// Shutdown cancels in-flight operations and waits for active handlers to finish.
+func (r *Runtime) applyLifecycleConfig(raw []byte, isReconfigure bool) (*masking.Service, error) {
+	var lr lifecycleRequest
+	if len(raw) > 0 {
+		if err := json.Unmarshal(raw, &lr); err != nil {
+			return nil, err
+		}
+	}
+	dataDir, sectionYAML, hasExplicitFields, err := masking.ExtractPluginConfigYAML(lr.ConfigYAML)
+	if err != nil {
+		return nil, err
+	}
+	if dataDir == "" {
+		dataDir = masking.DefaultDataDir
+	}
+
+	r.mu.Lock()
+	svc := r.service
+	r.mu.Unlock()
+
+	var cfg masking.Config
+	if hasExplicitFields {
+		parsed, parseErr := masking.ParseConfig(sectionYAML)
+		if parseErr != nil {
+			return nil, parseErr
+		}
+		cfg = parsed
+	} else if svc != nil && (dataDir == svc.DataDir() || !isReconfigure) {
+		cfg = svc.Config()
+	} else {
+		loaded, _, exists, loadErr := masking.LoadConfigFile(masking.ConfigFilePath(dataDir))
+		if loadErr != nil {
+			r.logFn()("warn", fmt.Sprintf("cpa-masking failed to load %s, using defaults: %v", masking.ConfigFilePath(dataDir), loadErr))
+			cfg = masking.DefaultConfig()
+		} else if exists {
+			cfg = loaded
+		} else {
+			cfg = masking.DefaultConfig()
+		}
+	}
+
+	if svc == nil {
+		return masking.NewServiceWithDataDir(cfg, lr.PluginDir, dataDir, r.logFn())
+	}
+	if err := svc.ReconfigureWithDataDir(cfg, lr.PluginDir, dataDir); err != nil {
+		return nil, err
+	}
+	return svc, nil
+}
+
+// Shutdown cancels in-flight operations, stops managed background workers, and flushes pending stats.
 func (r *Runtime) Shutdown() {
 	r.mu.Lock()
 	r.quiesced = true
 	r.registered = false
 	cancel := r.cancel
+	svc := r.service
+	r.service = nil
 	r.mu.Unlock()
 	if cancel != nil {
 		cancel()
 	}
 	r.active.Wait()
+	if svc != nil {
+		svc.Close()
+	}
 }
 
 func (r *Runtime) logFn() func(level, msg string) {

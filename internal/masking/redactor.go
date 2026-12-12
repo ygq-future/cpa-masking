@@ -6,6 +6,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"time"
 )
 
 // Span represents a detected sensitive substring in a text segment.
@@ -24,6 +25,14 @@ type Detection struct {
 	Length int    `json:"length"`
 	Prefix string `json:"prefix"`
 	Source string `json:"source"`
+}
+
+// RedactedItem captures an original value and its assigned placeholder for local history persistence.
+type RedactedItem struct {
+	Original    string
+	Placeholder string
+	Label       string
+	Source      string
 }
 
 // Redactor detects and masks sensitive spans using Gitleaks rules, built-in PII rules,
@@ -77,8 +86,8 @@ var (
 	reURLBasicAuthPassword = regexp.MustCompile(`[a-zA-Z][a-zA-Z0-9+\-.]*://[^/\s:@]+:([^/\s]{4,})@[^/\s@:/]+`)
 
 	reEmail    = regexp.MustCompile(`\b[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}\b`)
-	reCNPhone  = regexp.MustCompile(`(?:\+86[\s\-]?)?\b(1[3-9]\d{9})\b`)
-	reCNIDCard = regexp.MustCompile(`\b([1-9]\d{5}(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\d{3}[\dXx])\b`)
+	reCNPhone  = regexp.MustCompile(`(?:\+86[\s\-]?)?(1[3-9]\d{9})`)
+	reCNIDCard = regexp.MustCompile(`([1-9]\d{5}(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\d{3}[\dXx])`)
 	reBankCard = regexp.MustCompile(`\b(\d{16,19})\b`)
 	reUSSSN    = regexp.MustCompile(`\b(\d{3}-\d{2}-\d{4})\b`)
 	reIPv4     = regexp.MustCompile(`\b((?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(?:\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3})\b`)
@@ -87,13 +96,18 @@ var (
 
 // RedactText scans text, applies rules and optional AstrLink Guard, and returns masked text + detections.
 func (r *Redactor) RedactText(ctx context.Context, text string) (string, []Detection, error) {
-	masked, detections, _, err := r.redactWithMeta(ctx, text)
+	masked, detections, _, _, err := r.redactWithDetails(ctx, text)
 	return masked, detections, err
 }
 
 func (r *Redactor) redactWithMeta(ctx context.Context, text string) (string, []Detection, string, error) {
+	masked, detections, _, guardErr, err := r.redactWithDetails(ctx, text)
+	return masked, detections, guardErr, err
+}
+
+func (r *Redactor) redactWithDetails(ctx context.Context, text string) (string, []Detection, []RedactedItem, string, error) {
 	if strings.TrimSpace(text) == "" {
-		return text, nil, "", nil
+		return text, nil, nil, "", nil
 	}
 
 	var spans []Span
@@ -122,7 +136,7 @@ func (r *Redactor) redactWithMeta(ctx context.Context, text string) (string, []D
 			spans = append(spans, Span{Start: m[0], End: m[1], Label: "EMAIL", Source: "rule:email", Score: 1.0})
 		}
 		for _, m := range reCNPhone.FindAllStringSubmatchIndex(text, -1) {
-			if len(m) >= 4 && m[2] >= 0 {
+			if len(m) >= 4 && m[2] >= 0 && hasASCIIAlnumBoundary(text, m[0], m[1]) {
 				prefixStart := max(m[0]-24, 0)
 				if !rePhoneCtx.MatchString(text[prefixStart:m[0]]) {
 					spans = append(spans, Span{Start: m[0], End: m[1], Label: "PHONE", Source: "rule:cn-phone", Score: 1.0})
@@ -130,8 +144,8 @@ func (r *Redactor) redactWithMeta(ctx context.Context, text string) (string, []D
 			}
 		}
 		for _, m := range reCNIDCard.FindAllStringSubmatchIndex(text, -1) {
-			if len(m) >= 4 && m[2] >= 0 && validCNIDCard(text[m[2]:m[3]]) {
-				spans = append(spans, Span{Start: m[2], End: m[3], Label: "ID_CARD", Source: "rule:cn-id-card", Score: 1.0})
+			if len(m) >= 4 && m[2] >= 0 && hasASCIIAlnumBoundary(text, m[2], m[3]) && validCNIDCard(text[m[2]:m[3]]) {
+				spans = append(spans, Span{Start: m[2], End: m[3], Label: "ID_CARD", Source: "rule:cn-id-card", Score: 1.0, Priority: 1})
 			}
 		}
 		for _, m := range reBankCard.FindAllStringSubmatchIndex(text, -1) {
@@ -156,7 +170,7 @@ func (r *Redactor) redactWithMeta(ctx context.Context, text string) (string, []D
 
 	for _, re := range r.wordRes {
 		for _, m := range re.FindAllStringIndex(text, -1) {
-			spans = append(spans, Span{Start: m[0], End: m[1], Label: "TERM", Source: "word", Score: 1.0})
+			spans = append(spans, Span{Start: m[0], End: m[1], Label: "TERM", Source: "word", Score: 1.0, Priority: 3})
 		}
 	}
 
@@ -169,7 +183,7 @@ func (r *Redactor) redactWithMeta(ctx context.Context, text string) (string, []D
 			src = "custom:" + cr.Name
 		}
 		for _, m := range cr.compiled.FindAllStringIndex(text, -1) {
-			spans = append(spans, Span{Start: m[0], End: m[1], Label: cr.Type, Source: src, Score: 1.0})
+			spans = append(spans, Span{Start: m[0], End: m[1], Label: cr.Type, Source: src, Score: 1.0, Priority: 3})
 		}
 	}
 
@@ -177,16 +191,13 @@ func (r *Redactor) redactWithMeta(ctx context.Context, text string) (string, []D
 		guardSpans, err := r.guard.Detect(ctx, text)
 		if err != nil {
 			guardErrMsg = err.Error()
-			if !r.cfg.AstrLinkGuard.FailOpen {
-				return text, nil, guardErrMsg, err
-			}
 		} else {
 			spans = append(spans, guardSpans...)
 		}
 	}
 
 	if len(spans) == 0 {
-		return text, nil, guardErrMsg, nil
+		return text, nil, nil, guardErrMsg, nil
 	}
 
 	filtered := spans[:0]
@@ -204,11 +215,12 @@ func (r *Redactor) redactWithMeta(ctx context.Context, text string) (string, []D
 		filtered = append(filtered, sp)
 	}
 	if len(filtered) == 0 {
-		return text, nil, guardErrMsg, nil
+		return text, nil, nil, guardErrMsg, nil
 	}
 
 	merged := mergeSpans(filtered)
 	detections := make([]Detection, 0, len(merged))
+	items := make([]RedactedItem, 0, len(merged))
 	for _, sp := range merged {
 		val := text[sp.Start:sp.End]
 		detections = append(detections, Detection{
@@ -220,7 +232,14 @@ func (r *Redactor) redactWithMeta(ctx context.Context, text string) (string, []D
 	}
 
 	if r.cfg.Action != ActionMask {
-		return text, detections, guardErrMsg, nil
+		for _, sp := range merged {
+			items = append(items, RedactedItem{
+				Original: text[sp.Start:sp.End],
+				Label:    sp.Label,
+				Source:   sp.Source,
+			})
+		}
+		return text, detections, items, guardErrMsg, nil
 	}
 
 	var b strings.Builder
@@ -228,16 +247,23 @@ func (r *Redactor) redactWithMeta(ctx context.Context, text string) (string, []D
 	cursor := 0
 	for _, sp := range merged {
 		b.WriteString(text[cursor:sp.Start])
-		ph := r.vault.Mask(sp.Label, text[sp.Start:sp.End])
+		orig := text[sp.Start:sp.End]
+		ph := r.vault.Mask(sp.Label, orig)
 		b.WriteString(ph)
+		items = append(items, RedactedItem{
+			Original:    orig,
+			Placeholder: ph,
+			Label:       sp.Label,
+			Source:      sp.Source,
+		})
 		cursor = sp.End
 	}
 	b.WriteString(text[cursor:])
-	return b.String(), detections, guardErrMsg, nil
+	return b.String(), detections, items, guardErrMsg, nil
 }
 
 func mergeSpans(spans []Span) []Span {
-	sort.Slice(spans, func(i, j int) bool {
+	sort.SliceStable(spans, func(i, j int) bool {
 		if spans[i].Start != spans[j].Start {
 			return spans[i].Start < spans[j].Start
 		}
@@ -262,6 +288,20 @@ func mergeSpans(spans []Span) []Span {
 	return out
 }
 
+func isASCIIAlnum(b byte) bool {
+	return (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+func hasASCIIAlnumBoundary(text string, start, end int) bool {
+	if start > 0 && isASCIIAlnum(text[start-1]) {
+		return false
+	}
+	if end < len(text) && isASCIIAlnum(text[end]) {
+		return false
+	}
+	return true
+}
+
 func isAlreadyPlaceholder(s string) bool {
 	return strings.HasPrefix(s, "{{") && strings.HasSuffix(s, "}}") && placeholderLooseRe.MatchString(s)
 }
@@ -274,25 +314,45 @@ func safePrefix(s string) string {
 	return string(r[:3]) + "…"
 }
 
+func validCNProvince(code string) bool {
+	switch code {
+	case "11", "12", "13", "14", "15",
+		"21", "22", "23",
+		"31", "32", "33", "34", "35", "36", "37",
+		"41", "42", "43", "44", "45", "46",
+		"50", "51", "52", "53", "54",
+		"61", "62", "63", "64", "65",
+		"71", "81", "82", "83", "91":
+		return true
+	default:
+		return false
+	}
+}
+
 func validCNIDCard(id string) bool {
 	if len(id) != 18 {
 		return false
 	}
-	weights := [17]int{7, 9, 10, 5, 8, 4, 2, 1, 6, 3, 7, 9, 10, 5, 8, 4, 2}
-	checkChars := "10X98765432"
-	sum := 0
 	for i := range 17 {
 		if id[i] < '0' || id[i] > '9' {
 			return false
 		}
-		sum += int(id[i]-'0') * weights[i]
 	}
-	expected := checkChars[sum%11]
 	last := id[17]
-	if last == 'x' {
-		last = 'X'
+	if (last < '0' || last > '9') && last != 'X' && last != 'x' {
+		return false
 	}
-	return last == expected
+	if !validCNProvince(id[:2]) {
+		return false
+	}
+	year := int(id[6]-'0')*1000 + int(id[7]-'0')*100 + int(id[8]-'0')*10 + int(id[9]-'0')
+	month := int(id[10]-'0')*10 + int(id[11]-'0')
+	day := int(id[12]-'0')*10 + int(id[13]-'0')
+	if year < 1900 || year > 2099 || month < 1 || month > 12 || day < 1 || day > 31 {
+		return false
+	}
+	dt := time.Date(year, time.Month(month), day, 0, 0, 0, 0, time.UTC)
+	return dt.Year() == year && int(dt.Month()) == month && dt.Day() == day
 }
 
 func validLuhn(num string) bool {

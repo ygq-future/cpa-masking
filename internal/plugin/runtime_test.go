@@ -3,11 +3,12 @@ package plugin_test
 import (
 	"encoding/json"
 	"net/http"
+	"path/filepath"
 	"strings"
 	"testing"
 
-	"cpa-plugin-masking/internal/masking"
-	"cpa-plugin-masking/internal/plugin"
+	"cpa-masking/internal/masking"
+	"cpa-masking/internal/plugin"
 )
 
 type rpcEnvelope struct {
@@ -39,6 +40,7 @@ func callRPC(t *testing.T, rt *plugin.Runtime, method string, req any) rpcEnvelo
 }
 
 func TestRuntimeLifecycleAndManagementRPC(t *testing.T) {
+	dataDir := filepath.ToSlash(t.TempDir())
 	var logs []string
 	rt := plugin.NewWithHost(func(method string, raw []byte) ([]byte, error) {
 		if method == "host.log" {
@@ -53,9 +55,9 @@ func TestRuntimeLifecycleAndManagementRPC(t *testing.T) {
 		t.Fatalf("expected not_registered before register, got: %+v", preReg)
 	}
 
-	// 2. Register plugin.
+	// 2. Register plugin with isolated data_dir.
 	regEnv := callRPC(t, rt, "plugin.register", map[string]any{
-		"config_yaml": []byte("redact_secrets: true\naction: mask\n"),
+		"config_yaml": []byte("data_dir: " + dataDir + "\nredact_secrets: true\naction: mask\n"),
 	})
 	if !regEnv.OK {
 		t.Fatalf("plugin.register failed: %+v", regEnv.Error)
@@ -82,7 +84,7 @@ func TestRuntimeLifecycleAndManagementRPC(t *testing.T) {
 		}
 	}
 
-	// 3. management.register exposes /panel and management routes.
+	// 3. management.register exposes /panel and all management routes.
 	mgmtReg := callRPC(t, rt, "management.register", map[string]any{"BasePath": "/v0/management"})
 	if !mgmtReg.OK {
 		t.Fatalf("management.register failed: %+v", mgmtReg.Error)
@@ -103,8 +105,8 @@ func TestRuntimeLifecycleAndManagementRPC(t *testing.T) {
 	if len(regRoutes.Resources) != 1 || regRoutes.Resources[0].Path != masking.PanelResourcePath {
 		t.Fatalf("unexpected management resources: %+v", regRoutes.Resources)
 	}
-	if len(regRoutes.Routes) < 6 {
-		t.Fatalf("expected management routes registered, got %d", len(regRoutes.Routes))
+	if len(regRoutes.Routes) < 12 {
+		t.Fatalf("expected all management routes registered, got %d", len(regRoutes.Routes))
 	}
 
 	// 4. management.handle serves panel HTML, dashboard, settings, and preview.
@@ -126,7 +128,7 @@ func TestRuntimeLifecycleAndManagementRPC(t *testing.T) {
 		t.Fatalf("unexpected panel HTML status=%d", mgmtResp.StatusCode)
 	}
 
-	// 5. Request + response interception round-trip through RPC.
+	// 5. Request + response interception round-trip through RPC and populates history.
 	secret := "ghp_9xK2mQp7Lz4Rt8Vw3Yz6Ab1Cd5Ef7Gh9Jk2M"
 	reqJSON := []byte(`{"model":"gpt-4o","messages":[{"role":"user","content":"token ` + secret + `"}]}`)
 	reqEnv := callRPC(t, rt, "request.intercept_before", masking.RequestInterceptRequest{
@@ -144,6 +146,31 @@ func TestRuntimeLifecycleAndManagementRPC(t *testing.T) {
 	}
 	if len(reqRes.Body) == 0 || strings.Contains(string(reqRes.Body), secret) {
 		t.Fatalf("expected masked request body without secret, got: %s", string(reqRes.Body))
+	}
+
+	histEnv := callRPC(t, rt, "management.handle", map[string]any{
+		"Method": http.MethodGet,
+		"Path":   masking.MgmtBase + "/history",
+	})
+	if !histEnv.OK {
+		t.Fatalf("GET history failed: %+v", histEnv.Error)
+	}
+	var histMgmt struct {
+		StatusCode int    `json:"StatusCode"`
+		Body       []byte `json:"Body"`
+	}
+	if err := json.Unmarshal(histEnv.Result, &histMgmt); err != nil {
+		t.Fatalf("unmarshal history mgmt response: %v", err)
+	}
+	var histPayload struct {
+		Entries []masking.HistoryEntry `json:"entries"`
+		Total   int                    `json:"total"`
+	}
+	if err := json.Unmarshal(histMgmt.Body, &histPayload); err != nil {
+		t.Fatalf("unmarshal history payload: %v", err)
+	}
+	if histPayload.Total != 1 || histPayload.Entries[0].Original != secret || histPayload.Entries[0].Count != 1 {
+		t.Fatalf("unexpected history payload: %+v", histPayload)
 	}
 
 	respEnv := callRPC(t, rt, "response.intercept_after", masking.ResponseInterceptRequest{
@@ -164,7 +191,7 @@ func TestRuntimeLifecycleAndManagementRPC(t *testing.T) {
 
 	// 6. Invalid plugin.reconfigure rejects error and keeps existing config active.
 	badReconf := callRPC(t, rt, "plugin.reconfigure", map[string]any{
-		"config_yaml": []byte("gitleaks_toml: missing-file.toml\n"),
+		"config_yaml": []byte("data_dir: " + dataDir + "\ngitleaks_toml: missing-file.toml\n"),
 	})
 	if badReconf.OK || badReconf.Error == nil || badReconf.Error.Code != "invalid_config" {
 		t.Fatalf("expected invalid_config on bad reconfigure, got: %+v", badReconf)
@@ -180,9 +207,24 @@ func TestRuntimeLifecycleAndManagementRPC(t *testing.T) {
 		t.Fatalf("expected active config to remain working after rejected reconfigure: %+v", stillMasked.Error)
 	}
 
-	// 6b. Valid reconfigure must re-advertise metadata and capabilities to the host.
+	// 6b. PUT settings persists UI config and data_dir-only reconfigure preserves it.
+	uiCfg := masking.DefaultConfig()
+	uiCfg.RedactPublicIP = true
+	uiCfgBytes, err := json.Marshal(uiCfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	putEnv := callRPC(t, rt, "management.handle", map[string]any{
+		"Method": http.MethodPut,
+		"Path":   masking.MgmtBase + "/settings",
+		"Body":   uiCfgBytes,
+	})
+	if !putEnv.OK {
+		t.Fatalf("PUT settings failed: %+v", putEnv.Error)
+	}
+
 	reconf := callRPC(t, rt, "plugin.reconfigure", map[string]any{
-		"config_yaml": []byte("redact_secrets: true\naction: mask\n"),
+		"config_yaml": []byte("data_dir: " + dataDir + "\n"),
 	})
 	if !reconf.OK {
 		t.Fatalf("plugin.reconfigure failed: %+v", reconf.Error)
@@ -202,6 +244,30 @@ func TestRuntimeLifecycleAndManagementRPC(t *testing.T) {
 	}
 	if !reconfReg.Capabilities["management_api"] || !reconfReg.Capabilities["request_interceptor"] {
 		t.Fatalf("expected reconfigure to keep capabilities, got: %+v", reconfReg.Capabilities)
+	}
+
+	// Verify UI-saved RedactPublicIP survived host reconfigure without business fields.
+	settingsEnv := callRPC(t, rt, "management.handle", map[string]any{
+		"Method": http.MethodGet,
+		"Path":   masking.MgmtBase + "/settings",
+	})
+	if !settingsEnv.OK {
+		t.Fatalf("GET settings failed: %+v", settingsEnv.Error)
+	}
+	var settingsMgmt struct {
+		Body []byte `json:"Body"`
+	}
+	if err := json.Unmarshal(settingsEnv.Result, &settingsMgmt); err != nil {
+		t.Fatal(err)
+	}
+	var settingsBody struct {
+		Config masking.Config `json:"config"`
+	}
+	if err := json.Unmarshal(settingsMgmt.Body, &settingsBody); err != nil {
+		t.Fatal(err)
+	}
+	if !settingsBody.Config.RedactPublicIP {
+		t.Fatalf("expected UI-saved RedactPublicIP=true to survive reconfigure, got: %+v", settingsBody.Config)
 	}
 
 	// 7. Quiesce rejects subsequent RPCs, then shutdown succeeds cleanly.

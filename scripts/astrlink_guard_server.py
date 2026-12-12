@@ -14,15 +14,42 @@ Endpoints:
 
 import argparse
 import json
-import os
+import signal
+import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import List, Dict, Any
+from typing import Any, Dict, List
 
 import numpy as np
 import onnxruntime as ort
-from huggingface_hub import snapshot_download
 from tokenizers import Tokenizer
+
+
+def _load_id2label(variant_dir: Path) -> Dict[int, str]:
+    labels_path = variant_dir / "labels.json"
+    if labels_path.exists():
+        with open(labels_path, "r", encoding="utf-8") as f:
+            labels_data = json.load(f)
+        if isinstance(labels_data, dict) and "id2label" in labels_data:
+            return {int(k): str(v) for k, v in labels_data["id2label"].items()}
+        if isinstance(labels_data, list):
+            return {i: str(v) for i, v in enumerate(labels_data)}
+        if isinstance(labels_data, dict) and labels_data:
+            first_key = next(iter(labels_data.keys()))
+            try:
+                int(first_key)
+                return {int(k): str(v) for k, v in labels_data.items()}
+            except ValueError:
+                return {int(v): str(k) for k, v in labels_data.items()}
+
+    config_path = variant_dir / "config.json"
+    if config_path.exists():
+        with open(config_path, "r", encoding="utf-8") as f:
+            cfg = json.load(f)
+        if isinstance(cfg, dict) and isinstance(cfg.get("id2label"), dict):
+            return {int(k): str(v) for k, v in cfg["id2label"].items()}
+
+    raise FileNotFoundError(f"No valid labels.json or config.json id2label found in {variant_dir}")
 
 
 class AstrLinkGuardEngine:
@@ -31,14 +58,7 @@ class AstrLinkGuardEngine:
         if not variant_dir.exists():
             variant_dir = model_dir
 
-        with open(variant_dir / "labels.json", "r", encoding="utf-8") as f:
-            labels_data = json.load(f)
-        if isinstance(labels_data, dict) and "id2label" in labels_data:
-            self.id2label = {int(k): v for k, v in labels_data["id2label"].items()}
-        elif isinstance(labels_data, list):
-            self.id2label = {i: v for i, v in enumerate(labels_data)}
-        else:
-            self.id2label = {int(k): v for k, v in labels_data.items()}
+        self.id2label = _load_id2label(variant_dir)
 
         self.tokenizer = Tokenizer.from_file(str(variant_dir / "tokenizer.json"))
         self.tokenizer.no_truncation()
@@ -157,14 +177,16 @@ def main():
     if args.model_dir:
         model_dir = Path(args.model_dir)
     else:
-        print(f"Downloading {args.repo} ({args.variant}) from Hugging Face...")
+        from huggingface_hub import snapshot_download
+
+        print(f"Downloading {args.repo} ({args.variant}) from Hugging Face...", flush=True)
         local_path = snapshot_download(
             repo_id=args.repo,
             allow_patterns=[f"{args.variant}/*"],
         )
         model_dir = Path(local_path)
 
-    print(f"Loading AstrLink Guard from {model_dir} (variant={args.variant})...")
+    print(f"Loading AstrLink Guard from {model_dir} (variant={args.variant})...", flush=True)
     engine = AstrLinkGuardEngine(model_dir, variant=args.variant, threads=args.threads)
 
     class Handler(BaseHTTPRequestHandler):
@@ -201,8 +223,18 @@ def main():
             pass  # Silence per-request stdout logs to avoid leaking metadata
 
     server = ThreadingHTTPServer((args.host, args.port), Handler)
-    print(f"AstrLink Guard worker listening on http://{args.host}:{args.port}/detect")
-    server.serve_forever()
+
+    def _shutdown_handler(_signum, _frame):
+        threading.Thread(target=server.shutdown, daemon=True).start()
+
+    signal.signal(signal.SIGTERM, _shutdown_handler)
+    signal.signal(signal.SIGINT, _shutdown_handler)
+
+    print(f"AstrLink Guard worker listening on http://{args.host}:{args.port}/detect", flush=True)
+    try:
+        server.serve_forever()
+    finally:
+        server.server_close()
 
 
 if __name__ == "__main__":

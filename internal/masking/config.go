@@ -68,7 +68,7 @@ type Config struct {
 func DefaultConfig() Config {
 	return Config{
 		RedactSecrets:   true,
-		RedactPersonal:  false,
+		RedactPersonal:  true,
 		RedactPublicIP:  false,
 		Action:          ActionMask,
 		RedactWords:     []string{},
@@ -88,18 +88,22 @@ func DefaultConfig() Config {
 	}
 }
 
-// ConfigFields returns CPA Management metadata descriptors for the plugin config.
+// Clone returns a deep copy of Config with non-nil slices.
+func (c Config) Clone() Config {
+	out := c
+	out.RedactWords = cloneStrings(c.RedactWords)
+	out.Allowlist = cloneStrings(c.Allowlist)
+	out.SkipModels = cloneStrings(c.SkipModels)
+	out.SkipFormats = cloneStrings(c.SkipFormats)
+	out.CustomRules = cloneCustomRules(c.CustomRules)
+	out.AstrLinkGuard.SkipLabels = cloneStrings(c.AstrLinkGuard.SkipLabels)
+	return out
+}
+
+// ConfigFields stays empty so CPA's host config drawer does not rewrite config.yaml;
+// all plugin configuration is managed via the control panel and persisted in data/cpa-masking/config.json.
 func ConfigFields() []ConfigField {
-	return []ConfigField{
-		{Name: "redact_secrets", Type: "boolean", Description: "Mask API keys, tokens, private keys, and passwords (Gitleaks rules)."},
-		{Name: "gitleaks_toml", Type: "string", Description: "Optional custom gitleaks.toml path (empty uses embedded official Gitleaks rules)."},
-		{Name: "redact_personal", Type: "boolean", Description: "Mask emails, phone numbers, ID cards, and bank cards."},
-		{Name: "redact_public_ip", Type: "boolean", Description: "Mask public IPv4 addresses."},
-		{Name: "action", Type: "enum", EnumValues: []string{"mask", "warn", "block"}, Description: "Action when sensitive data is detected."},
-		{Name: "astrlink_guard.enabled", Type: "boolean", Description: "Enable optional local AstrLink Guard model scanning."},
-		{Name: "astrlink_guard.endpoint", Type: "string", Description: "Local AstrLink Guard HTTP endpoint (default http://127.0.0.1:8765/detect)."},
-		{Name: "astrlink_guard.threshold", Type: "number", Description: "Minimum confidence score for AstrLink Guard spans (default 0.8)."},
-	}
+	return nil
 }
 
 // ParseConfig parses and validates plugin YAML configuration.
@@ -113,7 +117,7 @@ func ParseConfig(raw []byte) (Config, error) {
 	return ValidateConfig(cfg)
 }
 
-// ValidateConfig normalizes defaults and compiles custom rules.
+// ValidateConfig normalizes defaults, forces fail-open guard safety, and compiles custom rules.
 func ValidateConfig(cfg Config) (Config, error) {
 	if cfg.Action == "" {
 		cfg.Action = ActionMask
@@ -139,20 +143,14 @@ func ValidateConfig(cfg Config) (Config, error) {
 	if cfg.AstrLinkGuard.TimeoutMs <= 0 {
 		cfg.AstrLinkGuard.TimeoutMs = 3000
 	}
+	cfg.AstrLinkGuard.FailOpen = true
 
 	cfg.RedactWords = normalizeStringSlice(cfg.RedactWords)
 	cfg.Allowlist = normalizeStringSlice(cfg.Allowlist)
 	cfg.SkipModels = normalizeStringSlice(cfg.SkipModels)
 	cfg.SkipFormats = normalizeStringSlice(cfg.SkipFormats)
 	cfg.AstrLinkGuard.SkipLabels = normalizeStringSlice(cfg.AstrLinkGuard.SkipLabels)
-
-	if cfg.CustomRules == nil {
-		cfg.CustomRules = []CustomRule{}
-	} else {
-		copied := make([]CustomRule, len(cfg.CustomRules))
-		copy(copied, cfg.CustomRules)
-		cfg.CustomRules = copied
-	}
+	cfg.CustomRules = cloneCustomRules(cfg.CustomRules)
 
 	for i := range cfg.CustomRules {
 		r := &cfg.CustomRules[i]
@@ -172,7 +170,7 @@ func ValidateConfig(cfg Config) (Config, error) {
 			r.compiled = re
 		case r.Prefix != "":
 			quoted := regexp.QuoteMeta(r.Prefix)
-			re, err := regexp.Compile(quoted + `[A-Za-z0-9_\-\.]{4,}`)
+			re, err := regexp.Compile(quoted + `[!#$%&*+\-./0-9:=?@A-Z^_a-z|~]*`)
 			if err != nil {
 				return cfg, fmt.Errorf("custom_rules[%d] (%s): invalid prefix: %w", i, r.Name, err)
 			}
@@ -183,6 +181,18 @@ func ValidateConfig(cfg Config) (Config, error) {
 	}
 
 	return cfg, nil
+}
+
+func cloneStrings(items []string) []string {
+	out := make([]string, len(items))
+	copy(out, items)
+	return out
+}
+
+func cloneCustomRules(rules []CustomRule) []CustomRule {
+	out := make([]CustomRule, len(rules))
+	copy(out, rules)
+	return out
 }
 
 func normalizeStringSlice(items []string) []string {

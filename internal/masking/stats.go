@@ -45,6 +45,7 @@ type Stats struct {
 	byLabel              map[string]int64
 	bySource             map[string]int64
 	recent               []RecentEvent
+	dirty                bool
 }
 
 // NewStats creates a new Stats tracker.
@@ -56,11 +57,49 @@ func NewStats() *Stats {
 	}
 }
 
+// LoadSnapshot hydrates persisted counters from disk without marking dirty.
+func (s *Stats) LoadSnapshot(snap StatsSnapshot) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.totalRequests = snap.TotalRequests
+	s.redactedRequests = snap.RedactedRequests
+	s.warnedRequests = snap.WarnedRequests
+	s.blockedRequests = snap.BlockedRequests
+	s.maskedValues = snap.MaskedValues
+	s.restoredPlaceholders = snap.RestoredPlaceholders
+	clear(s.byLabel)
+	maps.Copy(s.byLabel, snap.ByLabel)
+	clear(s.bySource)
+	maps.Copy(s.bySource, snap.BySource)
+	if len(snap.Recent) > 0 {
+		s.recent = make([]RecentEvent, min(len(snap.Recent), maxRecentEvents))
+		copy(s.recent, snap.Recent)
+	} else {
+		s.recent = s.recent[:0]
+	}
+	s.dirty = false
+}
+
+// Dirty reports whether counters changed since the last MarkClean or LoadSnapshot.
+func (s *Stats) Dirty() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.dirty
+}
+
+// MarkClean clears the dirty flag after stats persistence succeeds.
+func (s *Stats) MarkClean() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.dirty = false
+}
+
 // RecordInspected increments the total inspected request counter.
 func (s *Stats) RecordInspected() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.totalRequests++
+	s.dirty = true
 }
 
 // RecordDetections records detections from one request interception pass.
@@ -113,6 +152,7 @@ func (s *Stats) RecordDetections(requestID, model, format string, action ActionP
 	if len(s.recent) > maxRecentEvents {
 		s.recent = s.recent[:maxRecentEvents]
 	}
+	s.dirty = true
 }
 
 // RecordRestore increments the count of restored placeholders across JSON and SSE responses.
@@ -123,6 +163,7 @@ func (s *Stats) RecordRestore(count int) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.restoredPlaceholders += int64(count)
+	s.dirty = true
 }
 
 // Snapshot returns a deep copy of current statistics.
@@ -165,4 +206,5 @@ func (s *Stats) Reset() {
 	clear(s.byLabel)
 	clear(s.bySource)
 	s.recent = s.recent[:0]
+	s.dirty = true
 }

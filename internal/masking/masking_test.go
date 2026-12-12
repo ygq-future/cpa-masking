@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestMaskAndRestoreRoundTrip(t *testing.T) {
@@ -478,5 +479,379 @@ func TestManagementEndpointsAndIsolatedPreview(t *testing.T) {
 	}
 	if svc.VaultEntries() != 0 {
 		t.Fatalf("expected 0 vault entries after clear, got %d", svc.VaultEntries())
+	}
+}
+
+func TestDefaultConfigAndNonNilSlices(t *testing.T) {
+	def := DefaultConfig()
+	if !def.RedactPersonal {
+		t.Fatal("expected DefaultConfig().RedactPersonal to be true")
+	}
+	if !def.AstrLinkGuard.FailOpen {
+		t.Fatal("expected DefaultConfig().AstrLinkGuard.FailOpen to be true")
+	}
+	if ConfigFields() != nil {
+		t.Fatal("expected ConfigFields() to be nil")
+	}
+
+	svc, err := NewService(DefaultConfig(), "", nil)
+	if err != nil {
+		t.Fatalf("NewService failed: %v", err)
+	}
+	defer svc.Close()
+
+	raw, err := json.Marshal(svc.Config())
+	if err != nil {
+		t.Fatalf("marshal config failed: %v", err)
+	}
+	if strings.Contains(string(raw), ":null") {
+		t.Fatalf("expected all slices in Service.Config() to serialize as [], not null: %s", string(raw))
+	}
+}
+
+func TestChineseIDCardAndPhoneDetection(t *testing.T) {
+	cfg := DefaultConfig()
+	svc, err := NewService(cfg, "", nil)
+	if err != nil {
+		t.Fatalf("NewService failed: %v", err)
+	}
+	defer svc.Close()
+
+	prev, err := svc.Preview(context.Background(), "身份证430482200105190413号，另一个11010519491231002X，手机+8613800138000，订单order_id=13800138000", nil)
+	if err != nil {
+		t.Fatalf("Preview failed: %v", err)
+	}
+	for _, secret := range []string{"430482200105190413", "11010519491231002X", "+8613800138000"} {
+		if strings.Contains(prev.Masked, secret) {
+			t.Errorf("expected %q to be masked, got: %s", secret, prev.Masked)
+		}
+		if !strings.Contains(prev.Restored, secret) {
+			t.Errorf("expected %q to be restored, got: %s", secret, prev.Restored)
+		}
+	}
+	if !strings.Contains(prev.Masked, "{{ID_CARD_") {
+		t.Errorf("expected {{ID_CARD_...}} placeholder, got: %s", prev.Masked)
+	}
+	if !strings.Contains(prev.Masked, "order_id=13800138000") {
+		t.Errorf("expected order_id phone false-positive guard to preserve order_id=13800138000, got: %s", prev.Masked)
+	}
+
+	badPrev, err := svc.Preview(context.Background(), "invalidDate=430482200102300413 invalidProv=990482200105190413", nil)
+	if err != nil {
+		t.Fatalf("Preview bad IDs failed: %v", err)
+	}
+	if len(badPrev.Detections) != 0 {
+		t.Fatalf("expected invalid date/province IDs not to trigger detections, got: %+v", badPrev.Detections)
+	}
+}
+
+func TestCustomRulePrefixSpecialChars(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.RedactSecrets = true
+	cfg.RedactPersonal = true
+	cfg.CustomRules = []CustomRule{
+		{Name: "owner", Type: "CUSTOM_KEY", Prefix: "Sheep"},
+	}
+
+	svc, err := NewService(cfg, "", nil)
+	if err != nil {
+		t.Fatalf("NewService failed: %v", err)
+	}
+	defer svc.Close()
+
+	curlCmd := "curl -X POST \\\n" +
+		"  -H 'Authorization: Bearer Sheep@xbddd!' \\\n" +
+		"  -F 'file=@./vertexapi.json' \\\n" +
+		"  -F 'location=global' \\\n" +
+		"  http://127.0.0.1:38317/v0/management/vertex/import\n" +
+		"bare=Sheep token2=Sheep#123+abc="
+
+	reqBody, err := json.Marshal(map[string]any{
+		"model":    "gpt-4o",
+		"messages": []map[string]any{{"role": "user", "content": curlCmd}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := svc.InterceptRequest(context.Background(), RequestInterceptRequest{
+		RequestID: "custom-prefix-1",
+		Body:      reqBody,
+	}, true)
+	if err != nil {
+		t.Fatalf("InterceptRequest failed: %v", err)
+	}
+	if len(res.Body) == 0 {
+		t.Fatal("expected modified body")
+	}
+
+	var maskedReq map[string]any
+	if err := json.Unmarshal(res.Body, &maskedReq); err != nil {
+		t.Fatal(err)
+	}
+	maskedContent := maskedReq["messages"].([]any)[0].(map[string]any)["content"].(string)
+
+	if strings.Contains(maskedContent, "Sheep") || strings.Contains(maskedContent, "xbddd!") {
+		t.Fatalf("expected entire Sheep@xbddd! token to be masked, got:\n%s", maskedContent)
+	}
+	if !strings.Contains(maskedContent, "{{CUSTOM_KEY_") {
+		t.Fatalf("expected {{CUSTOM_KEY_...}} placeholder, got:\n%s", maskedContent)
+	}
+	if !strings.Contains(maskedContent, "file=@./vertexapi.json") {
+		t.Fatalf("expected file=@./vertexapi.json to remain untouched, got:\n%s", maskedContent)
+	}
+
+	respBody, err := json.Marshal(map[string]any{
+		"choices": []map[string]any{{"message": map[string]any{"role": "assistant", "content": maskedContent}}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	respRes, err := svc.InterceptResponse(context.Background(), ResponseInterceptRequest{
+		Kind:      "execution",
+		RequestID: "custom-prefix-1",
+		Body:      respBody,
+	})
+	if err != nil {
+		t.Fatalf("InterceptResponse failed: %v", err)
+	}
+	var restoredResp map[string]any
+	if err := json.Unmarshal(respRes.Body, &restoredResp); err != nil {
+		t.Fatal(err)
+	}
+	restoredContent := restoredResp["choices"].([]any)[0].(map[string]any)["message"].(map[string]any)["content"].(string)
+	if restoredContent != curlCmd {
+		t.Fatalf("round-trip mismatch:\ngot:\n%s\nwant:\n%s", restoredContent, curlCmd)
+	}
+}
+
+func TestPersistentStorageAndDeduplicatedHistory(t *testing.T) {
+	dataDir := t.TempDir()
+	svc, err := NewServiceWithDataDir(DefaultConfig(), "", dataDir, nil)
+	if err != nil {
+		t.Fatalf("NewServiceWithDataDir failed: %v", err)
+	}
+
+	var firstMasked []byte
+	for i := range 5 {
+		body := []byte(`{"model":"gpt-4o","messages":[{"role":"user","content":"call 13800138000 and 13800138000"}]}`)
+		res, iErr := svc.InterceptRequest(context.Background(), RequestInterceptRequest{
+			RequestID:    "hist-req-" + string(rune('a'+i)),
+			SourceFormat: "openai",
+			Model:        "gpt-4o",
+			Body:         body,
+		}, true)
+		if iErr != nil {
+			t.Fatalf("InterceptRequest failed: %v", iErr)
+		}
+		if i == 0 {
+			firstMasked = res.Body
+		}
+	}
+	svc.Close()
+
+	entries, total := svc.History(100, "")
+	if total != 1 || len(entries) != 1 {
+		t.Fatalf("expected 1 deduplicated history entry, got total=%d entries=%+v", total, entries)
+	}
+	if entries[0].Original != "13800138000" || entries[0].Count != 10 || !strings.HasPrefix(entries[0].Placeholder, "{{PHONE_") {
+		t.Fatalf("unexpected deduplicated entry: %+v", entries[0])
+	}
+
+	for _, name := range []string{ConfigFileName, HistoryFileName, StatsFileName} {
+		raw, readErr := os.ReadFile(filepath.Join(dataDir, name))
+		if readErr != nil {
+			t.Fatalf("expected %s on disk: %v", name, readErr)
+		}
+		if strings.Contains(string(raw), "\n") {
+			t.Fatalf("expected %s to be compact JSON without newlines, got: %s", name, string(raw))
+		}
+	}
+
+	// Simulate plugin restart loading from dataDir.
+	reloadedCfg, _, exists, loadErr := LoadConfigFile(ConfigFilePath(dataDir))
+	if loadErr != nil || !exists {
+		t.Fatalf("LoadConfigFile failed: exists=%v err=%v", exists, loadErr)
+	}
+	svc2, err := NewServiceWithDataDir(reloadedCfg, "", dataDir, nil)
+	if err != nil {
+		t.Fatalf("restarted NewServiceWithDataDir failed: %v", err)
+	}
+	defer svc2.Close()
+
+	if svc2.StatsSnapshot().MaskedValues != 10 {
+		t.Fatalf("expected persisted MaskedValues=10, got %d", svc2.StatsSnapshot().MaskedValues)
+	}
+
+	// Restarted service must still restore pre-restart placeholders via seeded vault!
+	respRes, err := svc2.InterceptResponse(context.Background(), ResponseInterceptRequest{
+		Kind:      "execution",
+		RequestID: "after-restart",
+		Body:      firstMasked,
+	})
+	if err != nil {
+		t.Fatalf("InterceptResponse after restart failed: %v", err)
+	}
+	if !strings.Contains(string(respRes.Body), "13800138000") {
+		t.Fatalf("expected restarted service to restore pre-restart placeholder, got: %s", string(respRes.Body))
+	}
+
+	// Clear history removes entries on disk too.
+	if err := svc2.ClearHistory(); err != nil {
+		t.Fatalf("ClearHistory failed: %v", err)
+	}
+	if _, afterClear := svc2.History(100, ""); afterClear != 0 {
+		t.Fatalf("expected 0 history entries after clear, got %d", afterClear)
+	}
+}
+
+func TestHistorySizeCapPruning(t *testing.T) {
+	histPath := filepath.Join(t.TempDir(), HistoryFileName)
+	const maxBytes = 1024
+	store, err := NewHistoryStore(histPath, maxBytes)
+	if err != nil {
+		t.Fatalf("NewHistoryStore failed: %v", err)
+	}
+
+	for i := range 30 {
+		orig := "secret_value_" + strings.Repeat("x", 40) + "_" + string(rune('A'+i))
+		ph := "{{SECRET_" + strings.Repeat("a", 7) + string(rune('a'+(i%26))) + "}}"
+		if err := store.Record([]HistoryRecordInput{{
+			Original:    orig,
+			Placeholder: ph,
+			Label:       "SECRET",
+			Source:      "test",
+			Action:      "mask",
+		}}); err != nil {
+			t.Fatalf("Record %d failed: %v", i, err)
+		}
+	}
+
+	raw, err := os.ReadFile(histPath)
+	if err != nil {
+		t.Fatalf("read history file failed: %v", err)
+	}
+	if len(raw) > maxBytes {
+		t.Fatalf("expected history.json <= %d bytes, got %d bytes", maxBytes, len(raw))
+	}
+	_, total := store.Entries(100, "")
+	if total == 0 || total >= 30 {
+		t.Fatalf("expected partial trimming to keep newest entries under %d bytes, got total=%d", maxBytes, total)
+	}
+}
+
+func TestGuardManagerDownloadAutoLifecycleAndFailOpen(t *testing.T) {
+	modelFiles := map[string]string{
+		"config.json":          `{"id2label":{"0":"O","1":"B-private_person","2":"I-private_person"}}`,
+		"labels.json":          `{"0":"O","1":"B-private_person","2":"I-private_person"}`,
+		"model_int8.onnx":      "fake-onnx-header",
+		"model_int8.onnx_data": "fake-onnx-weights",
+		"tokenizer.json":       `{"version":"1.0"}`,
+	}
+
+	dlSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		name := strings.TrimPrefix(r.URL.Path, "/")
+		if content, ok := modelFiles[name]; ok {
+			_, _ = w.Write([]byte(content))
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer dlSrv.Close()
+
+	workerSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/health" {
+			_ = json.NewEncoder(w).Encode(map[string]string{
+				"status":  "ok",
+				"model":   "QuantumNous/astrlink-guard",
+				"variant": "int8",
+			})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(guardDetectResponse{
+			OffsetUnit: "rune",
+			Spans:      []guardSpan{{Start: 0, End: 2, Label: "private_person", Score: 0.96}},
+		})
+	}))
+	defer workerSrv.Close()
+
+	modelsRoot := filepath.Join(t.TempDir(), "models", "astrlink-guard")
+	mgr := NewGuardManager(modelsRoot, nil)
+	defer mgr.Close()
+	mgr.baseURLs = []string{dlSrv.URL}
+	mgr.ensureRuntimeFn = func(context.Context) (string, error) {
+		return "python3-test", nil
+	}
+	mgr.startWorkerFn = func(ctx context.Context, _ string) (string, func() error, error) {
+		return workerSrv.URL + "/detect", func() error {
+			<-ctx.Done()
+			return nil
+		}, nil
+	}
+
+	mgr.StartDownload()
+	var st GuardStatus
+	for range 200 {
+		st = mgr.Status(context.Background(), false)
+		if st.DownloadState == "completed" {
+			break
+		}
+		if st.DownloadState == "error" {
+			t.Fatalf("unexpected download error: %s", st.Error)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !st.ModelInstalled || st.DownloadState != "completed" {
+		t.Fatalf("expected installed model after download, got: %+v", st)
+	}
+
+	mgr.SyncEnabled(true)
+	for range 200 {
+		st = mgr.Status(context.Background(), true)
+		if st.WorkerState == "running" && st.Reachable {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if st.WorkerState != "running" || !st.Reachable || mgr.LiveEndpoint() == "" {
+		t.Fatalf("expected running reachable worker after SyncEnabled(true), got: %+v", st)
+	}
+
+	mgr.SyncEnabled(false)
+	st = mgr.Status(context.Background(), false)
+	if st.WorkerState != "stopped" || mgr.LiveEndpoint() != "" {
+		t.Fatalf("expected stopped worker after SyncEnabled(false), got: %+v", st)
+	}
+
+	if err := mgr.DeleteModel(); err != nil {
+		t.Fatalf("DeleteModel failed: %v", err)
+	}
+	if installed, _ := mgr.IsModelInstalled(); installed {
+		t.Fatal("expected model to be removed after DeleteModel")
+	}
+
+	// Verify Fail-Open when guard is enabled but unreachable.
+	closedSrv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	closedURL := closedSrv.URL + "/detect"
+	closedSrv.Close()
+
+	cfg := DefaultConfig()
+	cfg.AstrLinkGuard.Enabled = true
+	cfg.AstrLinkGuard.Endpoint = closedURL
+	svc, err := NewService(cfg, "", nil)
+	if err != nil {
+		t.Fatalf("NewService failed: %v", err)
+	}
+	defer svc.Close()
+
+	res, err := svc.InterceptRequest(context.Background(), RequestInterceptRequest{
+		RequestID: "failopen-1",
+		Body:      []byte(`{"model":"gpt-4o","messages":[{"role":"user","content":"call 13800138000"}]}`),
+	}, true)
+	if err != nil {
+		t.Fatalf("expected fail-open request not to error when guard unreachable, got: %v", err)
+	}
+	if res.Terminate || strings.Contains(string(res.Body), "13800138000") {
+		t.Fatalf("expected fail-open to continue rule masking without termination, got: %+v body=%s", res, string(res.Body))
 	}
 }

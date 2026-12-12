@@ -1,4 +1,4 @@
-module cpa-plugin-masking
+module cpa-masking
 
 go 1.24
 

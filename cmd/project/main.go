@@ -279,7 +279,7 @@ func newController(root string, verbose bool) (*controller, error) {
 	}
 	artifactModule := filepath.Join(out, "go.mod")
 	if _, err := os.Stat(artifactModule); errors.Is(err, fs.ErrNotExist) {
-		if err := os.WriteFile(artifactModule, []byte("module cpa-plugin-masking/artifacts\n"), 0o644); err != nil {
+		if err := os.WriteFile(artifactModule, []byte("module cpa-masking/artifacts\n"), 0o644); err != nil {
 			return nil, err
 		}
 	} else if err != nil {
@@ -661,7 +661,7 @@ func (c *controller) test(prebuilt bool) error {
 		}
 		if event.Action == "pass" && event.Test != "" {
 			passed = true
-			if event.Package == "cpa-plugin-masking" && event.Test == "TestNativeABI" {
+			if event.Package == "cpa-masking" && event.Test == "TestNativeABI" {
 				native = true
 			}
 		}

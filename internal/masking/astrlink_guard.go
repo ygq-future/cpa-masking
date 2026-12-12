@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -12,11 +13,14 @@ import (
 	"unicode/utf8"
 )
 
+const defaultGuardEndpoint = "http://127.0.0.1:8765/detect"
+
 // AstrLinkGuardClient calls a local AstrLink Guard HTTP inference worker.
 type AstrLinkGuardClient struct {
 	cfg        AstrLinkGuardConfig
 	httpClient *http.Client
 	skipLabels map[string]struct{}
+	endpointFn func() string
 }
 
 // GuardHealth reports the connectivity and model metadata of the AstrLink Guard worker.
@@ -32,6 +36,11 @@ type GuardHealth struct {
 
 // NewAstrLinkGuardClient creates a client for the optional local AstrLink Guard service.
 func NewAstrLinkGuardClient(cfg AstrLinkGuardConfig) *AstrLinkGuardClient {
+	return NewAstrLinkGuardClientWithResolver(cfg, nil)
+}
+
+// NewAstrLinkGuardClientWithResolver creates a client that resolves its endpoint dynamically when endpointFn is provided.
+func NewAstrLinkGuardClientWithResolver(cfg AstrLinkGuardConfig, endpointFn func() string) *AstrLinkGuardClient {
 	skip := make(map[string]struct{}, len(cfg.SkipLabels))
 	for _, l := range cfg.SkipLabels {
 		l = strings.ToLower(strings.TrimSpace(l))
@@ -49,7 +58,15 @@ func NewAstrLinkGuardClient(cfg AstrLinkGuardConfig) *AstrLinkGuardClient {
 			Timeout: timeout,
 		},
 		skipLabels: skip,
+		endpointFn: endpointFn,
 	}
+}
+
+func (c *AstrLinkGuardClient) resolveEndpoint() string {
+	if c.endpointFn != nil {
+		return strings.TrimSpace(c.endpointFn())
+	}
+	return strings.TrimSpace(c.cfg.Endpoint)
 }
 
 type guardDetectRequest struct {
@@ -75,6 +92,11 @@ func (c *AstrLinkGuardClient) Detect(ctx context.Context, text string) ([]Span, 
 		return nil, nil
 	}
 
+	endpoint := c.resolveEndpoint()
+	if endpoint == "" {
+		return nil, errors.New("astrlink_guard local worker is not running")
+	}
+
 	reqBody, err := json.Marshal(guardDetectRequest{
 		Text:      text,
 		Threshold: c.cfg.Threshold,
@@ -83,7 +105,7 @@ func (c *AstrLinkGuardClient) Detect(ctx context.Context, text string) ([]Span, 
 		return nil, err
 	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.cfg.Endpoint, bytes.NewReader(reqBody))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(reqBody))
 	if err != nil {
 		return nil, err
 	}

@@ -155,6 +155,7 @@ int main(int argc, char** argv) {
 	}
 
 	runCmd := exec.Command(probeBin, libPath)
+	runCmd.Dir = t.TempDir()
 	if out, err := runCmd.CombinedOutput(); err != nil {
 		t.Fatalf("C ABI probe failed for %s: %v\n%s", libPath, err, string(out))
 	}
