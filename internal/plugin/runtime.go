@@ -54,14 +54,14 @@ type lifecycleRequest struct {
 }
 
 type managementRoute struct {
-	Method string
-	Path   string
+	Method string `json:"method"`
+	Path   string `json:"path"`
 }
 
 type resourceRoute struct {
-	Path        string
-	Menu        string
-	Description string
+	Path        string `json:"path"`
+	Menu        string `json:"menu"`
+	Description string `json:"description"`
 }
 
 type managementRequest struct {
@@ -278,23 +278,7 @@ func (r *Runtime) handleLifecycle(method string, raw []byte) []byte {
 		r.quiesced = false
 		r.mu.Unlock()
 
-		return success(registration{
-			SchemaVersion: SchemaVersion,
-			Metadata: metadata{
-				Name:             Name,
-				Version:          cpamasking.Version(),
-				Author:           "cpa-masking",
-				GitHubRepository: "https://github.com/cpa-masking/cpa-masking",
-				ConfigFields:     masking.ConfigFields(),
-			},
-			Capabilities: capabilities{
-				RequestInterceptor:        true,
-				RequestLifecyclePlugin:    true,
-				ResponseInterceptor:       true,
-				ResponseStreamInterceptor: true,
-				ManagementAPI:             true,
-			},
-		})
+		return success(registrationResult())
 
 	case "plugin.reconfigure":
 		var lr lifecycleRequest
@@ -323,7 +307,7 @@ func (r *Runtime) handleLifecycle(method string, raw []byte) []byte {
 		r.mu.Lock()
 		r.service = svc
 		r.mu.Unlock()
-		return success(struct{}{})
+		return success(registrationResult())
 
 	case "plugin.quiesce":
 		r.mu.Lock()
@@ -371,6 +355,26 @@ func (r *Runtime) logFn() func(level, msg string) {
 			return
 		}
 		_, _ = r.call("host.log", payload)
+	}
+}
+
+func registrationResult() registration {
+	return registration{
+		SchemaVersion: SchemaVersion,
+		Metadata: metadata{
+			Name:             Name,
+			Version:          cpamasking.Version(),
+			Author:           "cpa-masking",
+			GitHubRepository: "https://github.com/cpa-masking/cpa-masking",
+			ConfigFields:     masking.ConfigFields(),
+		},
+		Capabilities: capabilities{
+			RequestInterceptor:        true,
+			RequestLifecyclePlugin:    true,
+			ResponseInterceptor:       true,
+			ResponseStreamInterceptor: true,
+			ManagementAPI:             true,
+		},
 	}
 }
 

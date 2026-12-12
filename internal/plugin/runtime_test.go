@@ -180,6 +180,30 @@ func TestRuntimeLifecycleAndManagementRPC(t *testing.T) {
 		t.Fatalf("expected active config to remain working after rejected reconfigure: %+v", stillMasked.Error)
 	}
 
+	// 6b. Valid reconfigure must re-advertise metadata and capabilities to the host.
+	reconf := callRPC(t, rt, "plugin.reconfigure", map[string]any{
+		"config_yaml": []byte("redact_secrets: true\naction: mask\n"),
+	})
+	if !reconf.OK {
+		t.Fatalf("plugin.reconfigure failed: %+v", reconf.Error)
+	}
+	var reconfReg struct {
+		Metadata struct {
+			Name    string
+			Version string
+		}
+		Capabilities map[string]bool `json:"capabilities"`
+	}
+	if err := json.Unmarshal(reconf.Result, &reconfReg); err != nil {
+		t.Fatalf("unmarshal reconfigure result: %v", err)
+	}
+	if reconfReg.Metadata.Name == "" || reconfReg.Metadata.Version == "" {
+		t.Fatalf("expected reconfigure to return metadata, got: %+v", reconfReg.Metadata)
+	}
+	if !reconfReg.Capabilities["management_api"] || !reconfReg.Capabilities["request_interceptor"] {
+		t.Fatalf("expected reconfigure to keep capabilities, got: %+v", reconfReg.Capabilities)
+	}
+
 	// 7. Quiesce rejects subsequent RPCs, then shutdown succeeds cleanly.
 	if qEnv := callRPC(t, rt, "plugin.quiesce", map[string]any{}); !qEnv.OK {
 		t.Fatalf("plugin.quiesce failed: %+v", qEnv.Error)
