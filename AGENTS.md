@@ -13,7 +13,7 @@
 
 ## 目录与工程约束
 
-- 根 Markdown 仅保留 `README.md` 与 `AGENTS.md`；开发文档统一置于 `docs/`，版本发布说明位于 `.github/release-notes/`。
+- 根 Markdown 仅保留 `README.md`、`README.en.md` 与 `AGENTS.md`；两者章节结构保持 1:1 对齐。开发文档统一置于 `docs/`，版本发布说明位于 `.github/release-notes/`。
 - 所有构建产物、工具安装、缓存、临时文件与日志统一写入被 `.gitignore` 忽略的 `out/` 目录，不得在根目录或子包生成 `dist/`、`build/`、`target/`、`bin/`。
 - `cmd/cpa-masking/` 为原生 CGO 入口与 C 缓冲区边界；`internal/plugin/` 处理 CPA RPC 协议、生命周期与管理路由注册；`internal/masking/` 负责 Gitleaks/PII 脱敏、确定性占位符 Vault、流式 SSE 还原、AstrLink Guard 集成与 CPAMC 风格 Web 控制面板。
 - `cmd/project/` 使用纯 Go 标准库编排工具安装、质量门禁、构建、打包与 Conventional Commit 校验。

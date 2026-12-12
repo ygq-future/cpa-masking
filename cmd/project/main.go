@@ -551,7 +551,7 @@ func (c *controller) libraryPath() (string, error) {
 	switch goos + "/" + goarch {
 	case "windows/amd64", "windows/arm64":
 		extension = ".dll"
-	case "linux/amd64", "linux/arm64":
+	case "linux/amd64", "linux/arm64", "freebsd/amd64":
 		extension = ".so"
 	case "darwin/amd64", "darwin/arm64":
 		extension = ".dylib"
@@ -727,7 +727,7 @@ func (c *controller) bundle() (resultErr error) {
 		{filepath.Join(toolchainRoot, "PATENTS"), "licenses/Go-PATENTS"},
 	}
 	for _, relative := range []string{
-		"VERSION", "LICENSE", "README.md",
+		"VERSION", "LICENSE", "README.md", "README.en.md",
 		"docs/development.md", ".github/release-notes/v" + value + ".md",
 	} {
 		files = append(files, [2]string{filepath.Join(c.root, filepath.FromSlash(relative)), relative})

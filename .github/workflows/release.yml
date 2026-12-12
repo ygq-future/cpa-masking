@@ -152,8 +152,42 @@ jobs:
           if-no-files-found: error
           retention-days: 7
           overwrite: true
+  build-freebsd:
+    runs-on: ubuntu-24.04
+    env:
+      RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/tags/${{ inputs.tag || github.ref_name }}
+          persist-credentials: false
+          set-safe-directory: false
+      - name: Build and package FreeBSD library
+        uses: vmactions/freebsd-vm@v1
+        with:
+          usesh: true
+          prepare: |
+            pkg install -y curl
+          envs: "RELEASE_TAG GITHUB_WORKSPACE"
+          run: |
+            set -eu
+            cd "${GITHUB_WORKSPACE}"
+            fetch -o /tmp/go.tar.gz "https://go.dev/dl/1.24.3.freebsd-amd64.tar.gz"
+            tar -C /usr/local -xzf /tmp/go.tar.gz
+            export PATH="/usr/local/go/bin:${PATH}"
+            go version
+            TARGET_GOOS=freebsd TARGET_GOARCH=amd64 go run ./cmd/project package
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: cpa-masking-freebsd-amd64
+          path: |
+            out/dist/*.zip
+            out/dist/*.sha256
+          if-no-files-found: error
+          retention-days: 7
+          overwrite: true
   publish:
-    needs: [lint-test, commit-policy, static-gate, build]
+    needs: [lint-test, commit-policy, static-gate, build, build-freebsd]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -186,7 +220,7 @@ jobs:
         run: |
           set -euo pipefail
           version="$(tr -d '[:space:]' < VERSION)"
-          targets=(windows_amd64 windows_arm64 linux_amd64 linux_arm64 darwin_amd64 darwin_arm64)
+          targets=(windows_amd64 windows_arm64 linux_amd64 linux_arm64 darwin_amd64 darwin_arm64 freebsd_amd64)
           expected=""
           for target in "${targets[@]}"; do
             base="cpa-masking_${version}_${target}.zip"
@@ -220,7 +254,7 @@ jobs:
           set -euo pipefail
           version="$(tr -d '[:space:]' < VERSION)"
           assets=()
-          for target in windows_amd64 windows_arm64 linux_amd64 linux_arm64 darwin_amd64 darwin_arm64; do
+          for target in windows_amd64 windows_arm64 linux_amd64 linux_arm64 darwin_amd64 darwin_arm64 freebsd_amd64; do
             base="cpa-masking_${version}_${target}.zip"
             assets+=("artifacts/$base")
           done

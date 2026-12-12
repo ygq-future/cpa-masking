@@ -4,15 +4,22 @@
     {
       "id": "cpa-masking",
       "name": "CPA Masking",
-      "description": "Magpie-style reversible privacy masking plugin for CLIProxyAPI with embedded Gitleaks 220+ secret rules, PII redaction, in-process AstrLink Guard entity detection, streaming SSE restoration, and a CPAMC-aligned web control panel.",
-      "author": "cpa-masking",
-      "version": "0.1.0",
-      "repository": "https://github.com/cpa-masking/cpa-masking",
-      "homepage": "https://github.com/cpa-masking/cpa-masking",
+      "description": "Reversible privacy masking for CLIProxyAPI: embeds 220+ Gitleaks secret rules, PII and custom redaction rules, in-process AstrLink Guard entity detection, deterministic placeholders, streaming SSE restoration, and a CPAMC-aligned control panel.",
+      "author": "ygq-future",
+      "repository": "https://github.com/ygq-future/cpa-masking",
+      "homepage": "https://github.com/ygq-future/cpa-masking",
       "license": "MIT",
-      "tags": ["masking", "privacy", "gitleaks", "astrlink-guard", "cliproxyapi"],
-      "install": {
-        "type": "github-release"
+      "tags": [
+        "masking",
+        "privacy",
+        "security",
+        "gitleaks",
+        "interceptor"
+      ],
+      "locales": {
+        "zh-CN": {
+          "description": "可逆隐私脱敏插件：内置 220+ Gitleaks 密钥规则、PII 与自定义脱敏、进程内 AstrLink Guard 实体识别，通过确定性占位符在响应中原样还原，并提供与 CPAMC 对齐的控制面板。"
+        }
       }
     }
   ]
