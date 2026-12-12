@@ -949,7 +949,7 @@ func (c *controller) pendingMessages() error {
 	if !ok || upstream == "" {
 		return nil
 	}
-	return c.commitRange(upstream+"..HEAD", true)
+	return c.commitRange(upstream+"..HEAD", false)
 }
 
 func (c *controller) optional(args ...string) (string, bool) {
