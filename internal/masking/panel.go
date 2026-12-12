@@ -204,31 +204,19 @@ func (s *Service) HandleManagement(
 		probe := query.Get("probe") == "1" || strings.EqualFold(query.Get("probe"), "true")
 		return jsonManagementResult(http.StatusOK, s.GuardStatus(ctx, probe))
 
+	case method == http.MethodPost && cleanPath == MgmtBase+"/guard/download":
+		status, err := s.StartGuardDownload()
+		if err != nil {
+			return ManagementResult{}, &ManagementError{
+				Code:       "guard_download_failed",
+				Message:    err.Error(),
+				HTTPStatus: http.StatusBadRequest,
+			}
+		}
+		return jsonManagementResult(http.StatusAccepted, status)
+
 	case method == http.MethodPost && cleanPath == MgmtBase+"/guard/health":
-		cfg := s.Config().AstrLinkGuard
-		if len(body) > 0 {
-			var req struct {
-				Endpoint  string `json:"endpoint"`
-				TimeoutMs int    `json:"timeout_ms"`
-			}
-			if err := json.Unmarshal(body, &req); err != nil {
-				return ManagementResult{}, &ManagementError{
-					Code:       "invalid_request",
-					Message:    fmt.Sprintf("invalid guard health JSON: %v", err),
-					HTTPStatus: http.StatusBadRequest,
-				}
-			}
-			if strings.TrimSpace(req.Endpoint) != "" {
-				cfg.Endpoint = strings.TrimSpace(req.Endpoint)
-			}
-			if req.TimeoutMs > 0 {
-				cfg.TimeoutMs = req.TimeoutMs
-			}
-		}
-		if isBuiltinGuardEndpoint(cfg.Endpoint) {
-			return jsonManagementResult(http.StatusOK, s.GuardStatus(ctx, true))
-		}
-		return jsonManagementResult(http.StatusOK, CheckGuardHealth(ctx, cfg))
+		return jsonManagementResult(http.StatusOK, s.GuardStatus(ctx, true))
 
 	case method == http.MethodPost && cleanPath == MgmtBase+"/rules/sync":
 		res, err := s.SyncGitleaksRules(ctx, "")

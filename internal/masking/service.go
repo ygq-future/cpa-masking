@@ -6,8 +6,10 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
+	"reflect"
 	"strings"
 	"sync"
 	"time"
@@ -131,7 +133,7 @@ type Service struct {
 	gitleaks    *GitleaksEngine
 	vault       *Vault
 	history     *HistoryStore
-	guardCache  *GuardStatus
+	guard       *AstrLinkGuardClient
 	redactor    *Redactor
 	stats       *Stats
 	streamState map[string]*streamRestoreState
@@ -185,7 +187,7 @@ func NewServiceWithDataDir(cfg Config, pluginDir, dataDir string, logFn func(lev
 		}
 	}
 
-	guardClient := NewAstrLinkGuardClient(normalized.AstrLinkGuard)
+	guardClient := NewAstrLinkGuardClientWithDataDir(normalized.AstrLinkGuard, trimmedDataDir)
 
 	storedCfg := normalized.Clone()
 	storedCfg.PlaceholderKey = ""
@@ -205,6 +207,7 @@ func NewServiceWithDataDir(cfg Config, pluginDir, dataDir string, logFn func(lev
 		gitleaks:    eng,
 		vault:       vault,
 		history:     history,
+		guard:       guardClient,
 		redactor:    NewRedactor(storedCfg, vault, guardClient, eng),
 		stats:       stats,
 		streamState: make(map[string]*streamRestoreState),
@@ -212,6 +215,7 @@ func NewServiceWithDataDir(cfg Config, pluginDir, dataDir string, logFn func(lev
 	}
 	s.logf("info", "cpa-masking loaded %d gitleaks rule(s) from %s", s.ruleCount, src)
 	s.logf("info", "AstrLink Guard %s", guardModeSummary(storedCfg.AstrLinkGuard))
+	s.prepareGuard(guardClient)
 	return s, nil
 }
 
@@ -231,6 +235,8 @@ func (s *Service) ReconfigureWithDataDir(cfg Config, pluginDir, dataDir string) 
 	curPluginDir := s.pluginDir
 	curDataDir := s.dataDir
 	curVaultKey := s.vaultKey
+	curCfg := s.cfg
+	oldGuard := s.guard
 	s.mu.RUnlock()
 
 	if pluginDir == "" {
@@ -239,6 +245,9 @@ func (s *Service) ReconfigureWithDataDir(cfg Config, pluginDir, dataDir string) 
 	trimmedDataDir := strings.TrimSpace(dataDir)
 	if trimmedDataDir == "" {
 		trimmedDataDir = curDataDir
+	}
+	if trimmedDataDir == "" && oldGuard != nil {
+		trimmedDataDir = oldGuard.DataDir()
 	}
 
 	eng, src, err := LoadGitleaksEngine(normalized.GitleaksTOML, pluginDir, trimmedDataDir)
@@ -302,18 +311,46 @@ func (s *Service) ReconfigureWithDataDir(cfg Config, pluginDir, dataDir string) 
 		s.vaultKey = effectiveKey
 	}
 
-	guardClient := NewAstrLinkGuardClient(storedCfg.AstrLinkGuard)
+	reuseGuard := oldGuard != nil && trimmedDataDir == curDataDir &&
+		reflect.DeepEqual(curCfg.AstrLinkGuard, storedCfg.AstrLinkGuard)
+	guardClient := oldGuard
+	if !reuseGuard {
+		guardClient = NewAstrLinkGuardClientWithDataDir(storedCfg.AstrLinkGuard, trimmedDataDir)
+	}
 	s.cfg = storedCfg
-	s.guardCache = nil
 	s.ruleCount = eng.RuleCount()
 	s.ruleSource = src
 	s.gitleaks = eng
+	s.guard = guardClient
 	s.redactor = NewRedactor(storedCfg, s.vault, guardClient, eng)
 	s.mu.Unlock()
 
 	s.logf("info", "cpa-masking configured with %d gitleaks rule(s) from %s", eng.RuleCount(), src)
 	s.logf("info", "AstrLink Guard %s", guardModeSummary(storedCfg.AstrLinkGuard))
+	if !reuseGuard {
+		s.prepareGuard(guardClient)
+		if oldGuard != nil {
+			go func() { _ = oldGuard.Close() }()
+		}
+	} else if storedCfg.AstrLinkGuard.Enabled {
+		s.prepareGuard(guardClient)
+	}
 	return nil
+}
+
+// prepareGuard loads the in-process model without blocking request handling.
+func (s *Service) prepareGuard(client *AstrLinkGuardClient) {
+	if client == nil || !client.cfg.Enabled {
+		return
+	}
+	go func() {
+		if err := client.Prepare(context.Background()); err != nil {
+			s.logf("warn", "cpa-masking AstrLink Guard 模型未就绪：%v", err)
+			return
+		}
+		status := client.Status()
+		s.logf("info", "cpa-masking AstrLink Guard model ready: %s %s via %s", status.Model, status.Variant, status.Engine)
+	}()
 }
 
 // Close flushes pending statistics.
@@ -322,11 +359,60 @@ func (s *Service) Close() {
 		return
 	}
 	s.saveStatsIfDirty()
+	s.mu.RLock()
+	guard := s.guard
+	s.mu.RUnlock()
+	if guard != nil {
+		_ = guard.Close()
+	}
 }
 
 // UpdateConfig validates and applies a new Config using the existing pluginDir and dataDir.
 func (s *Service) UpdateConfig(cfg Config) error {
-	return s.ReconfigureWithDataDir(cfg, "", "")
+	normalized, err := ValidateConfig(cfg)
+	if err != nil {
+		return err
+	}
+	if normalized.AstrLinkGuard.Enabled {
+		ready := guardAssetsReady(s.DataDir())
+		if !ready {
+			s.mu.RLock()
+			current := s.guard
+			s.mu.RUnlock()
+			ready = current != nil && current.AssetsReady()
+		}
+		if !ready {
+			s.logf("warn", "cpa-masking AstrLink Guard enable rejected: data_dir=%q assets missing", s.DataDir())
+			return errors.New("AstrLink Guard 模型文件未下载，请先在面板点击“下载模型”")
+		}
+	}
+	return s.ReconfigureWithDataDir(normalized, "", "")
+}
+
+// StartGuardDownload starts a manual model download for the in-process engine.
+func (s *Service) StartGuardDownload() (GuardStatus, error) {
+	s.mu.RLock()
+	guard := s.guard
+	s.mu.RUnlock()
+	if guard == nil {
+		return GuardStatus{}, errors.New("AstrLink Guard is not initialized")
+	}
+	status := guard.Status()
+	if status.ModelState == "downloading" || status.ModelState == "downloaded" || status.ModelState == "ready" {
+		return status, nil
+	}
+	go func() {
+		if err := guard.Download(context.Background()); err != nil {
+			s.logf("warn", "cpa-masking AstrLink Guard model download failed: %v", err)
+			return
+		}
+		s.logf("info", "cpa-masking AstrLink Guard model downloaded")
+	}()
+	status = guard.Status()
+	if status.ModelState != "downloading" && status.ModelState != "downloaded" && status.ModelState != "ready" {
+		status.ModelState = "downloading"
+	}
+	return status, nil
 }
 
 // Config returns a copy of the active configuration with guaranteed non-nil slices.
@@ -372,51 +458,23 @@ func (s *Service) ClearHistory() error {
 	return history.Clear()
 }
 
-// GuardStatus reports the active guard mode and health.
-func (s *Service) GuardStatus(ctx context.Context, probe bool) GuardStatus {
+// GuardStatus reports the in-process guard state.
+func (s *Service) GuardStatus(_ context.Context, _ bool) GuardStatus {
 	cfg := s.Config().AstrLinkGuard
-	status := GuardStatus{
-		Enabled:       cfg.Enabled,
-		Reachable:     true,
-		Mode:          "builtin",
-		Model:         "builtin",
-		Variant:       "heuristic",
-		RuntimeReady:  true,
-		RuntimeDetail: "进程内实体识别",
-		WorkerState:   "builtin",
-	}
-	endpoint := strings.TrimSpace(cfg.Endpoint)
-	if isBuiltinGuardEndpoint(endpoint) {
+	s.mu.RLock()
+	guard := s.guard
+	s.mu.RUnlock()
+	if guard != nil {
+		status := guard.Status()
+		status.Enabled = cfg.Enabled
 		return status
 	}
-	status.Mode = "external"
-	status.Endpoint = endpoint
-	status.Model = ""
-	status.Variant = ""
-	status.WorkerState = "external"
-	status.RuntimeDetail = "外部 AstrLink Guard 服务"
-	if !probe {
-		s.mu.RLock()
-		cached := s.guardCache
-		s.mu.RUnlock()
-		if cached != nil && cached.Mode == "external" && cached.Endpoint == endpoint {
-			return *cached
-		}
-		status.Reachable = false
-		status.Error = "尚未检测外部服务"
-		return status
+	return GuardStatus{
+		Enabled:     cfg.Enabled,
+		Mode:        "builtin",
+		ModelState:  "absent",
+		WorkerState: "in-process",
 	}
-	health := CheckGuardHealth(ctx, cfg)
-	status.Reachable = health.Reachable
-	status.LatencyMs = health.LatencyMs
-	status.Error = health.Error
-	status.Model = health.Model
-	status.Variant = health.Variant
-	cached := status
-	s.mu.Lock()
-	s.guardCache = &cached
-	s.mu.Unlock()
-	return status
 }
 
 // RuleInfo returns the compiled Gitleaks rule count and source description.
@@ -472,6 +530,8 @@ func (s *Service) Preview(ctx context.Context, text string, overrideCfg *Config)
 	pluginDir := s.pluginDir
 	dataDir := s.dataDir
 	eng := s.gitleaks
+	activeGuard := s.guard
+	activeCfg := s.cfg
 	s.mu.RUnlock()
 
 	if overrideCfg != nil {
@@ -490,7 +550,18 @@ func (s *Service) Preview(ctx context.Context, text string, overrideCfg *Config)
 	}
 
 	tmpVault := NewVault(cfg.PlaceholderKey, cfg.VaultMaxEntries)
-	tmpGuard := NewAstrLinkGuardClient(cfg.AstrLinkGuard)
+	tmpGuard := activeGuard
+	closeTmpGuard := false
+	if tmpGuard == nil || !reflect.DeepEqual(activeCfg.AstrLinkGuard, cfg.AstrLinkGuard) {
+		tmpGuard = NewAstrLinkGuardClientWithDataDir(cfg.AstrLinkGuard, dataDir)
+		closeTmpGuard = true
+		if cfg.AstrLinkGuard.Enabled {
+			_ = tmpGuard.Prepare(ctx)
+		}
+	}
+	if closeTmpGuard {
+		defer func() { _ = tmpGuard.Close() }()
+	}
 	tmpRedactor := NewRedactor(cfg, tmpVault, tmpGuard, eng)
 
 	masked, detections, guardErr, err := tmpRedactor.redactWithMeta(ctx, text)

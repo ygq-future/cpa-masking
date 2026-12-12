@@ -192,6 +192,7 @@ func (r *Runtime) Handle(method string, raw []byte) []byte {
 				{Method: http.MethodGet, Path: masking.MgmtBase + "/history"},
 				{Method: http.MethodPost, Path: masking.MgmtBase + "/history/clear"},
 				{Method: http.MethodGet, Path: masking.MgmtBase + "/guard/status"},
+				{Method: http.MethodPost, Path: masking.MgmtBase + "/guard/download"},
 				{Method: http.MethodPost, Path: masking.MgmtBase + "/guard/health"},
 				{Method: http.MethodPost, Path: masking.MgmtBase + "/rules/sync"},
 				{Method: http.MethodPost, Path: masking.MgmtBase + "/stats/reset"},

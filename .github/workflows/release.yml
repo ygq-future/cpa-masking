@@ -96,7 +96,7 @@ jobs:
             target: windows/arm64
             artifact: windows-arm64
             zig: true
-          - os: ubuntu-24.04
+          - os: ubuntu-22.04
             target: linux/amd64
             artifact: linux-amd64
           - os: ubuntu-24.04-arm

@@ -32,7 +32,7 @@
 - **PII 与自定义规则**：内置邮箱、中国大陆手机号（排除订单/快递等上下文）、校验位验证的身份证、Luhn 校验银行卡、US SSN、URL Basic Auth 密码与可选公网 IPv4；支持自定义敏感词、前缀/正则规则与精确匹配白名单。
 - **确定性占位符**：基于 HMAC-SHA256 生成 `{{TYPE_xxxxxxxx}}`，同一敏感值在后续轮次与进程重启后保持一致，不破坏大模型 Prompt Cache；映射文档留存于插件数据目录，可随时清空。
 - **完整响应还原**：同时处理非流式 JSON 与流式 SSE，自动拼接跨 chunk 截断的占位符并容忍模型轻微空格/大小写改写；支持 OpenAI Chat / Responses、Claude Messages、Gemini / Gemini CLI，自动跳过带签名的 Thinking 与 `thought: true` 块。
-- **进程内 AstrLink Guard**：安装即用，识别人名、地址、账号与出生日期；也可切换为外部 AstrLink Guard HTTP 服务，不可达时 Fail-Open 放行。
+- **进程内 AstrLink Guard（Go INT8）**：运行 `QuantumNous/astrlink-guard` INT8 模型，识别人名、地址、账号、出生日期等实体；在面板手动下载并校验模型后启用；模型不可用时 Fail-Open 放行。
 - **三档处置策略**：脱敏（`mask`）、仅告警（`warn`）与严格拦截（`block`），并可按模型与请求格式跳过脱敏。
 - **CPAMC 对齐控制面板**：自动读取 CPA 管理中心同源缓存中的 Management Key，跟随宿主「暖白 / 纯白 / 暗色」主题；全部开关、词表、白名单、自定义规则与 Guard 参数可视化配置并持久化；内置 Magpie 风格实时预览、命中历史与统计。
 - **宿主配置极简无扰**：宿主 `config.yaml` 仅需承载 `enabled`，业务设置统一保存在插件自己的 `data/cpa-masking/config.json`。
@@ -170,7 +170,8 @@ plugins:
 | **`GET`** | `/history` | 查询去重命中历史 |
 | **`POST`** | `/history/clear` | 清空命中历史 |
 | **`GET`** | `/guard/status` | 读取 AstrLink Guard 运行状态 |
-| **`POST`** | `/guard/health` | 主动探测外部 Guard 服务 |
+| **`POST`** | `/guard/download` | 手动下载并校验模型文件 |
+| **`POST`** | `/guard/health` | 读取进程内 Guard 健康状态 |
 | **`POST`** | `/rules/sync` | 从 GitHub 同步最新 Gitleaks 规则并热重载 |
 | **`POST`** | `/stats/reset` | 重置统计计数 |
 | **`POST`** | `/vault/clear` | 清空内存 Vault 与持久化映射 |
@@ -179,9 +180,10 @@ plugins:
 
 ## AstrLink Guard 实体识别
 
-在控制面板的 **「规则与策略配置 -> AstrLink Guard 实体识别」** 卡片中开启开关并保存即可，识别默认随插件在 CPA 进程内完成。
+在控制面板的 **「规则与策略配置 -> AstrLink Guard 实体识别」** 卡片中点击 **「下载模型」**，校验通过后开启开关并保存。模型保存在插件数据目录的 `guard/` 下，由纯 Go 代码在 CPA 进程内直接推理：
 
-如需使用自建的 `QuantumNous/astrlink-guard` ONNX 推理服务，可在同一卡片填写外部服务地址（HTTP `POST /detect`）；服务不可达时自动 Fail-Open 放行，不影响正常请求。
+- 模型文件使用 SHA-256 校验；未下载、下载不完整或校验未通过时无法启用，下载失败或模型未就绪时自动 Fail-Open 放行。
+- 推理为纯 Go 实现，支持 Windows、macOS 与 Linux 的 amd64/arm64。
 
 ---
 

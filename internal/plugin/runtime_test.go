@@ -119,6 +119,7 @@ func TestRuntimeLifecycleAndManagementRPC(t *testing.T) {
 		"GET /v0/management/plugins/cpa-masking/history",
 		"POST /v0/management/plugins/cpa-masking/history/clear",
 		"GET /v0/management/plugins/cpa-masking/guard/status",
+		"POST /v0/management/plugins/cpa-masking/guard/download",
 		"POST /v0/management/plugins/cpa-masking/guard/health",
 		"POST /v0/management/plugins/cpa-masking/rules/sync",
 		"POST /v0/management/plugins/cpa-masking/stats/reset",
@@ -128,9 +129,6 @@ func TestRuntimeLifecycleAndManagementRPC(t *testing.T) {
 		if _, ok := routes[route]; !ok {
 			t.Fatalf("missing management route %q in %+v", route, regRoutes.Routes)
 		}
-	}
-	if _, ok := routes["POST /v0/management/plugins/cpa-masking/guard/download"]; ok {
-		t.Fatal("guard download route must not be registered")
 	}
 
 	// 4. management.handle serves panel HTML, dashboard, settings, and preview.
@@ -364,7 +362,7 @@ func TestPanelSettingsPersistAcrossRestartAndYAMLIsIgnored(t *testing.T) {
 		t.Fatalf("expected host YAML behavior fields to be ignored, got: %+v", cfg)
 	}
 
-	cfg.AstrLinkGuard.Enabled = true
+	cfg.AstrLinkGuard.Enabled = false
 	cfg.AstrLinkGuard.Threshold = 0.9
 	body, err := json.Marshal(cfg)
 	if err != nil {
@@ -381,7 +379,7 @@ func TestPanelSettingsPersistAcrossRestartAndYAMLIsIgnored(t *testing.T) {
 	rt2 := newRuntime()
 	register(rt2, []byte("data_dir: "+dataDir+"\nastrlink_guard:\n  enabled: false\n  threshold: 0.5\n"))
 	got := readSettingsConfig(t, rt2)
-	if !got.AstrLinkGuard.Enabled || got.AstrLinkGuard.Threshold != 0.9 {
+	if got.AstrLinkGuard.Enabled || got.AstrLinkGuard.Threshold != 0.9 {
 		t.Fatalf("expected config.json to survive restart and ignore host YAML, got: %+v", got.AstrLinkGuard)
 	}
 }

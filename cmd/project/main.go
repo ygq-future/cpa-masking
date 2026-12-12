@@ -520,9 +520,23 @@ func (c *controller) lsp() error {
 	if err != nil {
 		return err
 	}
-	args := []string{"-logfile=" + filepath.Join(c.out, "logs", "gopls.log"), "check", "-severity=hint"}
-	_, err = c.tool("gopls", runPolicy{nonemptyFails: true}, append(args, files...)...)
-	return err
+	byDir := make(map[string][]string)
+	for _, name := range files {
+		dir := filepath.Dir(name)
+		byDir[dir] = append(byDir[dir], name)
+	}
+	dirs := make([]string, 0, len(byDir))
+	for dir := range byDir {
+		dirs = append(dirs, dir)
+	}
+	sort.Strings(dirs)
+	for _, dir := range dirs {
+		args := []string{"-logfile=" + filepath.Join(c.out, "logs", "gopls.log"), "check", "-severity=hint"}
+		if _, err := c.tool("gopls", runPolicy{nonemptyFails: true}, append(args, byDir[dir]...)...); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (c *controller) lint() error {

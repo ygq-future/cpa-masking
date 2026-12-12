@@ -26,10 +26,16 @@ go run ./cmd/project update-rules
 | --- | --- |
 | `cmd/cpa-masking/` | CGO 动态库入口、原生导出与 C 缓冲区所有权 |
 | `internal/plugin/` | CPA ABI / JSON RPC 协议、生命周期与管理路由分派 |
-| `internal/masking/` | Gitleaks 引擎、PII 规则、内存 Vault、SSE 还原、AstrLink Guard 进程内与外部实体识别、统计与管理面板 |
+| `internal/masking/` | Gitleaks 引擎、PII 规则、内存 Vault、SSE 还原、AstrLink Guard Go INT8 进程内推理、统计与管理面板 |
 | `cmd/project/` | Go 标准库编写的构建、质量门禁、打包与提交检查工具 |
 | `VERSION`、`version.go` | 产品版本唯一来源及 `//go:embed` 入口 |
 | `.github/workflows/` | GitHub Actions 5 平台 CI（`ci.yml`）与 7 目标打包发布流水线（`release.yml`） |
+
+## AstrLink Guard
+
+- 进程内引擎是纯 Go 的 BERT 推理实现，使用 `QuantumNous/astrlink-guard` INT8 模型；模型文件由面板手动下载到 `data/cpa-masking/guard/model/`，使用固定 SHA-256 校验；下载完成且校验通过后才能启用。
+- 推理代码位于 `internal/masking/guard/`，移植自 Magpie `internal/pii/guard`（Apache-2.0）；模型文件独立下载。
+- 所有平台共用同一份 Go 实现；启动时若配置已启用但模型文件缺失，会记录警告并在面板显示“模型文件未下载”，不会加载模型。
 
 ## 质量与发布规范
 

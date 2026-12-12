@@ -32,7 +32,7 @@ Before a request reaches an upstream, secrets, personal information, and custom 
 - **PII & Custom Rules**: Built-in detection for emails, mainland China phone numbers (with order/trace context exclusion), checksum-verified CN ID cards, Luhn-verified bank cards, US SSN, URL basic-auth passwords, and optional public IPv4; custom sensitive words, prefix/regex rules, and exact-match allowlists are supported.
 - **Deterministic Placeholders**: HMAC-SHA256 `{{TYPE_xxxxxxxx}}` placeholders keep the same sensitive value stable across later turns and process restarts without breaking the model's prompt cache; the mapping document stays in the plugin data directory and can be cleared at any time.
 - **Complete Response Restoration**: Handles both non-streaming JSON and streaming SSE, reassembles placeholders split across chunks, and tolerates minor whitespace or case rewrites; supports OpenAI Chat / Responses, Claude Messages, and Gemini / Gemini CLI, while skipping signed Thinking and `thought: true` blocks.
-- **In-Process AstrLink Guard**: Detects personal names, addresses, accounts, and birth dates immediately after install; an external AstrLink Guard HTTP service is also available, with fail-open behavior when unreachable.
+- **In-Process AstrLink Guard (Go INT8)**: Runs the `QuantumNous/astrlink-guard` INT8 model for names, addresses, accounts, birth dates, and related entities. Download and checksum-verify the model from the panel before enabling; requests fail open when the model is unavailable.
 - **Three Action Policies**: Mask (`mask`), warn only (`warn`), or strict block (`block`), with per-model and per-format skip lists.
 - **CPAMC-Aligned Control Panel**: Reads the Management Key from the CPA Management Center's same-origin cache, follows host themes (warm white / pure white / dark), and exposes every switch, word list, allowlist, custom rule, and Guard parameter for persistent visual editing, together with Magpie-style live preview, hit history, and statistics.
 - **Minimal Host Configuration**: The host `config.yaml` only needs `enabled`; business settings live in the plugin's own `data/cpa-masking/config.json`.
@@ -170,7 +170,8 @@ Management APIs require `Authorization: Bearer <management_key>` or `X-Managemen
 | **`GET`** | `/history` | Query deduplicated hit history |
 | **`POST`** | `/history/clear` | Clear hit history |
 | **`GET`** | `/guard/status` | Read AstrLink Guard runtime status |
-| **`POST`** | `/guard/health` | Probe the external Guard service |
+| **`POST`** | `/guard/download` | Download and verify the model files |
+| **`POST`** | `/guard/health` | Read in-process Guard health |
 | **`POST`** | `/rules/sync` | Sync the latest Gitleaks rules from GitHub and hot-reload them |
 | **`POST`** | `/stats/reset` | Reset statistics counters |
 | **`POST`** | `/vault/clear` | Clear the in-memory Vault and persisted mappings |
@@ -179,9 +180,10 @@ Management APIs require `Authorization: Bearer <management_key>` or `X-Managemen
 
 ## AstrLink Guard Entity Detection
 
-Open the **"规则与策略配置 -> AstrLink Guard 实体识别"** card in the control panel, enable the switch, and save; detection runs inside the CPA process by default.
+Open the **"规则与策略配置 -> AstrLink Guard 实体识别"** card in the control panel, click **"下载模型"**, wait for verification, then enable the switch and save. The `QuantumNous/astrlink-guard` INT8 model lives under the plugin data directory's `guard/` folder and runs inference in pure Go inside the CPA process:
 
-To use a self-hosted `QuantumNous/astrlink-guard` ONNX inference service, enter its endpoint (HTTP `POST /detect`) in the same card. When the service is unreachable the plugin fails open and lets the request through.
+- Model files are verified with SHA-256; enabling is blocked until the download is complete and valid, and requests fail open when the download fails or the model is not ready.
+- Inference is pure Go and supports Windows, macOS, and Linux on amd64/arm64.
 
 ---
 

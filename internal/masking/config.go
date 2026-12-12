@@ -25,12 +25,10 @@ type CustomRule struct {
 	compiled *regexp.Regexp
 }
 
-// AstrLinkGuardConfig configures entity detection and the optional external /detect service.
+// AstrLinkGuardConfig configures in-process entity detection.
 type AstrLinkGuardConfig struct {
 	Enabled    bool     `json:"enabled"`
-	Endpoint   string   `json:"endpoint"`
 	Threshold  float64  `json:"threshold"`
-	TimeoutMs  int      `json:"timeout_ms"`
 	FailOpen   bool     `json:"fail_open"`
 	SkipLabels []string `json:"skip_labels"`
 }
@@ -77,9 +75,7 @@ func DefaultConfig() Config {
 		VaultMaxEntries: 10000,
 		AstrLinkGuard: AstrLinkGuardConfig{
 			Enabled:    false,
-			Endpoint:   "",
 			Threshold:  0.8,
-			TimeoutMs:  3000,
 			FailOpen:   true,
 			SkipLabels: []string{},
 		},
@@ -120,15 +116,8 @@ func ValidateConfig(cfg Config) (Config, error) {
 	}
 
 	cfg.GitleaksTOML = strings.TrimSpace(cfg.GitleaksTOML)
-	cfg.AstrLinkGuard.Endpoint = strings.TrimSpace(cfg.AstrLinkGuard.Endpoint)
-	if cfg.AstrLinkGuard.Endpoint == modelServerEndpoint {
-		cfg.AstrLinkGuard.Endpoint = ""
-	}
 	if cfg.AstrLinkGuard.Threshold <= 0 || cfg.AstrLinkGuard.Threshold > 1.0 {
 		cfg.AstrLinkGuard.Threshold = 0.8
-	}
-	if cfg.AstrLinkGuard.TimeoutMs <= 0 {
-		cfg.AstrLinkGuard.TimeoutMs = 3000
 	}
 	cfg.AstrLinkGuard.FailOpen = true
 

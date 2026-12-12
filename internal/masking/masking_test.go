@@ -279,77 +279,6 @@ func TestStreamChunkBareJSONRestore(t *testing.T) {
 	}
 }
 
-func TestAstrLinkGuardUnicodeOffsetsAndHealth(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/health" {
-			_ = json.NewEncoder(w).Encode(map[string]string{
-				"status":  "ok",
-				"model":   "QuantumNous/astrlink-guard",
-				"variant": "int8",
-			})
-			return
-		}
-		var req guardDetectRequest
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-			http.Error(w, err.Error(), http.StatusBadRequest)
-			return
-		}
-		_ = json.NewEncoder(w).Encode(guardDetectResponse{
-			OffsetUnit: "rune",
-			Spans: []guardSpan{
-				{Start: 3, End: 5, Label: "private_person", Score: 0.95},
-			},
-		})
-	}))
-	defer srv.Close()
-
-	cfg := DefaultConfig()
-	cfg.AstrLinkGuard = AstrLinkGuardConfig{
-		Enabled:   true,
-		Endpoint:  srv.URL + "/detect",
-		Threshold: 0.8,
-		TimeoutMs: 2000,
-		FailOpen:  false,
-	}
-
-	health := CheckGuardHealth(context.Background(), cfg.AstrLinkGuard)
-	if !health.Reachable || health.Variant != "int8" {
-		t.Fatalf("expected reachable guard health, got: %+v", health)
-	}
-
-	svc, err := NewService(cfg, "", nil)
-	if err != nil {
-		t.Fatalf("NewService error: %v", err)
-	}
-
-	reqBody := `{"model":"claude-sonnet-4","messages":[{"role":"user","content":"请联系张三处理"}]}`
-	res, err := svc.InterceptRequest(context.Background(), RequestInterceptRequest{
-		RequestID: "guard-1",
-		Body:      []byte(reqBody),
-	}, true)
-	if err != nil {
-		t.Fatalf("InterceptRequest error: %v", err)
-	}
-	if strings.Contains(string(res.Body), "张三") {
-		t.Fatalf("expected 张三 to be masked by astrlink_guard, got: %s", string(res.Body))
-	}
-	if !strings.Contains(string(res.Body), "{{PERSON_") {
-		t.Fatalf("expected {{PERSON_...}} placeholder, got: %s", string(res.Body))
-	}
-
-	respRes, err := svc.InterceptResponse(context.Background(), ResponseInterceptRequest{
-		Kind:      "execution",
-		RequestID: "guard-1",
-		Body:      res.Body,
-	})
-	if err != nil {
-		t.Fatalf("InterceptResponse error: %v", err)
-	}
-	if !strings.Contains(string(respRes.Body), "请联系张三处理") {
-		t.Fatalf("expected original Chinese text restored, got: %s", string(respRes.Body))
-	}
-}
-
 func TestBlockActionDoesNotLeakSecret(t *testing.T) {
 	cfg := DefaultConfig()
 	cfg.Action = ActionBlock
@@ -713,6 +642,9 @@ func TestDefaultConfigAndNonNilSlices(t *testing.T) {
 	if !def.AstrLinkGuard.FailOpen {
 		t.Fatal("expected DefaultConfig().AstrLinkGuard.FailOpen to be true")
 	}
+	if def.AstrLinkGuard.Enabled {
+		t.Fatal("expected DefaultConfig().AstrLinkGuard.Enabled to be false")
+	}
 	if ConfigFields() != nil {
 		t.Fatal("expected ConfigFields() to be nil")
 	}
@@ -963,7 +895,23 @@ func TestHistorySizeCapPruning(t *testing.T) {
 	}
 }
 
+func TestUpdateConfigRequiresDownloadedGuard(t *testing.T) {
+	t.Setenv("CPA_MASKING_GUARD_ASSETS", "")
+	svc, err := NewService(DefaultConfig(), "", nil)
+	if err != nil {
+		t.Fatalf("NewService failed: %v", err)
+	}
+	defer svc.Close()
+
+	cfg := DefaultConfig()
+	cfg.AstrLinkGuard.Enabled = true
+	if err := svc.UpdateConfig(cfg); err == nil {
+		t.Fatal("expected enabling the built-in guard without downloaded assets to fail")
+	}
+}
+
 func TestBuiltinGuardAndFailOpen(t *testing.T) {
+	t.Setenv("CPA_MASKING_GUARD_ASSETS", "")
 	cfg := DefaultConfig()
 	cfg.AstrLinkGuard.Enabled = true
 	svc, err := NewService(cfg, "", nil)
@@ -972,9 +920,12 @@ func TestBuiltinGuardAndFailOpen(t *testing.T) {
 	}
 	defer svc.Close()
 
+	if err := svc.guard.Prepare(context.Background()); err == nil {
+		t.Fatal("expected in-memory guard without a data directory to fail preparation")
+	}
 	status := svc.GuardStatus(context.Background(), true)
-	if status.Mode != "builtin" || !status.Reachable || !status.RuntimeReady {
-		t.Fatalf("expected built-in guard to be ready without external runtime, got: %+v", status)
+	if status.Mode != "builtin" || status.ModelState != "error" {
+		t.Fatalf("expected built-in guard to report a missing data directory, got: %+v", status)
 	}
 
 	content := "联系人：\u738b\u5efa\u56fd，电话 13800138000，地址：\u5317\u4eac\u5e02\u671d\u9633\u533a\u5efa\u56fd\u8def88\u53f7"
@@ -993,35 +944,8 @@ func TestBuiltinGuardAndFailOpen(t *testing.T) {
 		t.Fatalf("InterceptRequest failed: %v", err)
 	}
 	masked := string(res.Body)
-	if !strings.Contains(masked, "{{PERSON_") {
-		t.Fatalf("expected built-in guard to mask the person name, got: %s", masked)
-	}
-	if strings.Contains(masked, "\u738b\u5efa\u56fd") {
-		t.Fatalf("expected person name to be masked, got: %s", masked)
+	if !strings.Contains(masked, "\u738b\u5efa\u56fd") {
+		t.Fatalf("expected fail-open without an installed model to preserve the name, got: %s", masked)
 	}
 
-	// Verify Fail-Open when an external guard is enabled but unreachable.
-	closedSrv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
-	closedURL := closedSrv.URL + "/detect"
-	closedSrv.Close()
-
-	extCfg := DefaultConfig()
-	extCfg.AstrLinkGuard.Enabled = true
-	extCfg.AstrLinkGuard.Endpoint = closedURL
-	extSvc, err := NewService(extCfg, "", nil)
-	if err != nil {
-		t.Fatalf("NewService failed: %v", err)
-	}
-	defer extSvc.Close()
-
-	res, err = extSvc.InterceptRequest(context.Background(), RequestInterceptRequest{
-		RequestID: "failopen-1",
-		Body:      []byte(`{"model":"gpt-4o","messages":[{"role":"user","content":"call 13800138000"}]}`),
-	}, true)
-	if err != nil {
-		t.Fatalf("expected fail-open request not to error when guard unreachable, got: %v", err)
-	}
-	if res.Terminate || strings.Contains(string(res.Body), "13800138000") {
-		t.Fatalf("expected fail-open to continue rule masking without termination, got: %+v body=%s", res, string(res.Body))
-	}
 }
