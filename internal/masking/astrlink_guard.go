@@ -32,7 +32,6 @@ type GuardStatus struct {
 	Total         int64  `json:"total_bytes,omitempty"`
 	Stage         string `json:"stage,omitempty"`
 	Engine        string `json:"engine,omitempty"`
-	EngineVersion string `json:"engine_version,omitempty"`
 	ModelDir      string `json:"model_dir,omitempty"`
 }
 

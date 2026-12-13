@@ -23,7 +23,6 @@ const (
 	guardModelRepo    = "QuantumNous/astrlink-guard"
 	guardModelVariant = "int8"
 	guardEngineName   = "go"
-	guardEngineRev    = "magpie-v0.1.1790"
 )
 
 var (
@@ -243,7 +242,6 @@ func (g *localGuardEngine) Status() GuardStatus {
 		Model:         guardModelRepo,
 		Variant:       guardModelVariant,
 		Engine:        guardEngineName,
-		EngineVersion: guardEngineRev,
 		ModelState:    phase,
 		Progress:      progress,
 		Downloaded:    downloaded,

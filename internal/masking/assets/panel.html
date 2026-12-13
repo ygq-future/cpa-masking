@@ -1082,7 +1082,7 @@
                 <span id="guardAccentBar" class="cell-accent-bar" style="--cell-accent: var(--text-quaternary)"></span>
               </div>
               <div id="valGuardStatus" class="cell-value">未启用</div>
-              <div id="valGuardDesc" class="cell-desc">进程内识别 · 人名、地址、账号、出生日期</div>
+              <div id="valGuardDesc" class="cell-desc">本地识别 · 人名、地址、账号、出生日期</div>
             </div>
           </div>
         </div>
@@ -1214,7 +1214,7 @@
                 </div>
                 <div class="field-control">
                   <label class="toggle-switch">
-                    <input type="checkbox" id="cfgCaseInsensitiveWords" onchange="onConfigFormInput()">
+                    <input type="checkbox" id="cfgCaseInsensitiveWords" checked onchange="onConfigFormInput()">
                     <span class="toggle-slider"></span>
                   </label>
                 </div>
@@ -1323,7 +1323,7 @@
               <span class="section-index-badge">04</span>
               <div class="section-card-heading">
                 <h3 class="section-card-title">AstrLink Guard 实体识别</h3>
-                <p class="section-card-desc">进程内运行 QuantumNous/astrlink-guard INT8 模型，识别人名、地址、账号与出生日期；下载并校验模型后启用。</p>
+                <p class="section-card-desc">本地运行 QuantumNous/astrlink-guard INT8 模型，识别人名、地址、账号与出生日期；下载并校验模型后启用。</p>
               </div>
               <div class="section-card-actions">
                 <button type="button" id="btnGuardDownload" class="btn btn-secondary btn-sm" onclick="downloadGuardModel()" hidden>下载模型</button>
@@ -2252,7 +2252,7 @@
         redact_secrets: Boolean(c.redact_secrets),
         redact_personal: Boolean(c.redact_personal),
         redact_public_ip: Boolean(c.redact_public_ip),
-        case_insensitive_words: Boolean(c.case_insensitive_words),
+        case_insensitive_words: c.case_insensitive_words !== false,
         action: String(c.action || "mask"),
         redact_words: normalizeStrArray(c.redact_words),
         custom_rules: normalizeCustomRules(c.custom_rules),
@@ -2466,7 +2466,7 @@
       if (!enabled) {
         if (state === "ready") {
           if (valStatus) valStatus.textContent = "模型已就绪";
-          if (valDesc) valDesc.textContent = "启用后立即使用进程内 Go 推理";
+          if (valDesc) valDesc.textContent = "启用后立即加载本地 Go 模型";
           if (gAccent) gAccent.style.setProperty("--cell-accent", "var(--viz-success)");
           if (gConnBadge) { gConnBadge.className = "badge badge-ok"; gConnBadge.textContent = "就绪"; }
         } else if (state === "downloaded") {
@@ -2487,8 +2487,8 @@
           if (gConnBadge) { gConnBadge.className = "badge"; gConnBadge.textContent = state === "incomplete" ? "需重新下载" : "未下载"; }
         }
       } else if (state === "ready") {
-        if (valStatus) valStatus.textContent = "进程内在线";
-        if (valDesc) valDesc.textContent = "Go INT8 · " + (g.engine_version || "magpie-v0.1.1790") + " · 阈值 " + (cfg.astrlink_guard && cfg.astrlink_guard.threshold || 0.8);
+        if (valStatus) valStatus.textContent = "已启用";
+        if (valDesc) valDesc.textContent = "Go INT8 · 阈值 " + (cfg.astrlink_guard && cfg.astrlink_guard.threshold || 0.8);
         if (gAccent) gAccent.style.setProperty("--cell-accent", "var(--viz-success)");
         if (gConnBadge) { gConnBadge.className = "badge badge-ok"; gConnBadge.textContent = "就绪"; }
       } else if (state === "downloading" || state === "loading") {

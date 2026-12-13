@@ -63,16 +63,17 @@ type Config struct {
 // DefaultConfig returns sensible Magpie-style defaults.
 func DefaultConfig() Config {
 	return Config{
-		RedactSecrets:   true,
-		RedactPersonal:  true,
-		RedactPublicIP:  false,
-		Action:          ActionMask,
-		RedactWords:     []string{},
-		CustomRules:     []CustomRule{},
-		Allowlist:       []string{},
-		SkipModels:      []string{},
-		SkipFormats:     []string{},
-		VaultMaxEntries: 10000,
+		RedactSecrets:       true,
+		RedactPersonal:      true,
+		CaseInsensitiveWord: true,
+		RedactPublicIP:      false,
+		Action:              ActionMask,
+		RedactWords:         []string{},
+		CustomRules:         []CustomRule{},
+		Allowlist:           []string{},
+		SkipModels:          []string{},
+		SkipFormats:         []string{},
+		VaultMaxEntries:     10000,
 		AstrLinkGuard: AstrLinkGuardConfig{
 			Enabled:    false,
 			Threshold:  0.8,
