@@ -379,8 +379,8 @@ func registrationResult() registration {
 		Metadata: metadata{
 			Name:             Name,
 			Version:          cpamasking.Version(),
-			Author:           "cpa-masking",
-			GitHubRepository: "https://github.com/cpa-masking/cpa-masking",
+			Author:           "ygq-future",
+			GitHubRepository: "https://github.com/ygq-future/cpa-masking",
 			ConfigFields:     masking.ConfigFields(),
 		},
 		Capabilities: capabilities{
