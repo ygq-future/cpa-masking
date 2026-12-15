@@ -2,6 +2,9 @@ package masking
 
 import (
 	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -135,5 +138,109 @@ func BenchmarkGuardDetect(b *testing.B) {
 		if _, err := client.Detect(context.Background(), text); err != nil {
 			b.Fatal(err)
 		}
+	}
+}
+
+func TestValidateConfigGuardEndpoint(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.AstrLinkGuard.Endpoint = "  http://127.0.0.1:8765/detect/  "
+	normalized, err := ValidateConfig(cfg)
+	if err != nil {
+		t.Fatalf("expected valid endpoint, got %v", err)
+	}
+	if normalized.AstrLinkGuard.Endpoint != "http://127.0.0.1:8765/detect" {
+		t.Fatalf("expected trimmed endpoint, got %q", normalized.AstrLinkGuard.Endpoint)
+	}
+
+	cfg.AstrLinkGuard.Endpoint = "ftp://127.0.0.1:8765/detect"
+	if _, err := ValidateConfig(cfg); err == nil {
+		t.Fatal("expected ftp scheme to be rejected")
+	}
+}
+
+func TestExternalGuardDetectHealthAndFailOpen(t *testing.T) {
+	t.Setenv("CPA_MASKING_GUARD_ASSETS", "")
+	var failDetect bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/health":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]string{
+				"status":  "ok",
+				"model":   "astrlink-guard",
+				"variant": "external",
+			})
+		case "/detect":
+			if failDetect {
+				http.Error(w, "upstream busy", http.StatusServiceUnavailable)
+				return
+			}
+			var req struct {
+				Text      string  `json:"text"`
+				Threshold float64 `json:"threshold"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"spans": []map[string]any{
+					{"start": 2, "end": 4, "label": "private_person", "score": 0.95},
+					{"start": 7, "end": 16, "label": "private_address", "score": 0.91},
+					{"start": 0, "end": 2, "label": "private_person", "score": 0.4},
+				},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	svc, err := NewService(DefaultConfig(), "", nil)
+	if err != nil {
+		t.Fatalf("NewService failed: %v", err)
+	}
+	defer svc.Close()
+
+	cfg := DefaultConfig()
+	cfg.AstrLinkGuard.Enabled = true
+	cfg.AstrLinkGuard.Endpoint = srv.URL + "/detect"
+	cfg.AstrLinkGuard.Threshold = 0.8
+	cfg.AstrLinkGuard.SkipLabels = []string{"ADDRESS"}
+	if err := svc.UpdateConfig(cfg); err != nil {
+		t.Fatalf("UpdateConfig with external endpoint should not require local assets: %v", err)
+	}
+
+	status := svc.GuardStatus(context.Background(), true)
+	if status.Mode != "external" || !status.Reachable || status.Model != "astrlink-guard" || status.Endpoint != cfg.AstrLinkGuard.Endpoint {
+		t.Fatalf("unexpected external guard status: %+v", status)
+	}
+	if _, err := svc.StartGuardDownload(); err == nil {
+		t.Fatal("expected StartGuardDownload to reject external guard mode")
+	}
+
+	const sampleText = "我叫张三，住在北京市朝阳区建国路88号"
+	preview, err := svc.Preview(context.Background(), sampleText, nil)
+	if err != nil {
+		t.Fatalf("Preview failed: %v", err)
+	}
+	if !strings.Contains(preview.Masked, "{{PERSON_") || strings.Contains(preview.Masked, "张三") {
+		t.Fatalf("expected PERSON to be masked, got %q", preview.Masked)
+	}
+	if !strings.Contains(preview.Masked, "北京市朝阳区建国路88号") {
+		t.Fatalf("expected ADDRESS to be skipped via skip_labels, got %q", preview.Masked)
+	}
+	if preview.Restored != sampleText {
+		t.Fatalf("expected full restoration, got %q", preview.Restored)
+	}
+
+	failDetect = true
+	failPreview, err := svc.Preview(context.Background(), "我叫李四", nil)
+	if err != nil {
+		t.Fatalf("expected fail-open when external guard errors, got %v", err)
+	}
+	if failPreview.Masked != "我叫李四" || failPreview.GuardError == "" {
+		t.Fatalf("expected fail-open text and guard_error, got %+v", failPreview)
 	}
 }

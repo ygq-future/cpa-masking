@@ -1,17 +1,34 @@
 package masking
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
+	"net/http"
 	"strings"
+	"sync"
+	"time"
+	"unicode/utf8"
 )
 
-// AstrLinkGuardClient runs the in-process guard engine.
+const (
+	externalGuardDetectTimeout = 5 * time.Second
+	externalGuardHealthTimeout = 2 * time.Second
+)
+
+// AstrLinkGuardClient runs the in-process guard engine or calls an external HTTP endpoint.
 type AstrLinkGuardClient struct {
 	cfg        AstrLinkGuardConfig
 	skipLabels map[string]struct{}
 	dataDir    string
 	local      localGuard
+	httpClient *http.Client
+
+	probeMu   sync.RWMutex
+	lastProbe *GuardStatus
 }
 
 // GuardStatus reports the active guard mode and health.
@@ -19,6 +36,7 @@ type GuardStatus struct {
 	Enabled       bool   `json:"enabled"`
 	Reachable     bool   `json:"reachable"`
 	Mode          string `json:"mode"`
+	Endpoint      string `json:"endpoint,omitempty"`
 	LatencyMs     int64  `json:"latency_ms,omitempty"`
 	Model         string `json:"model,omitempty"`
 	Variant       string `json:"variant,omitempty"`
@@ -35,8 +53,9 @@ type GuardStatus struct {
 	ModelDir      string `json:"model_dir,omitempty"`
 }
 
-// NewAstrLinkGuardClient creates a client for the in-process engine.
+// NewAstrLinkGuardClient creates a client for the in-process or external HTTP engine.
 func NewAstrLinkGuardClient(cfg AstrLinkGuardConfig) *AstrLinkGuardClient {
+	cfg.Endpoint = strings.TrimSpace(cfg.Endpoint)
 	skip := make(map[string]struct{}, len(cfg.SkipLabels))
 	for _, l := range cfg.SkipLabels {
 		l = strings.ToLower(strings.TrimSpace(l))
@@ -44,23 +63,35 @@ func NewAstrLinkGuardClient(cfg AstrLinkGuardConfig) *AstrLinkGuardClient {
 			skip[l] = struct{}{}
 		}
 	}
-	return &AstrLinkGuardClient{
+	client := &AstrLinkGuardClient{
 		cfg:        cfg,
 		skipLabels: skip,
 	}
+	if cfg.Endpoint != "" {
+		client.httpClient = &http.Client{Timeout: externalGuardDetectTimeout}
+	}
+	return client
 }
 
-// NewAstrLinkGuardClientWithDataDir creates a client backed by the model stored under dataDir.
+// NewAstrLinkGuardClientWithDataDir creates a client backed by the model stored under dataDir
+// or an external HTTP endpoint when cfg.Endpoint is set.
 func NewAstrLinkGuardClientWithDataDir(cfg AstrLinkGuardConfig, dataDir string) *AstrLinkGuardClient {
 	client := NewAstrLinkGuardClient(cfg)
 	client.dataDir = strings.TrimSpace(dataDir)
-	client.local = newLocalGuardEngine(cfg, client.dataDir)
+	if !client.IsExternal() {
+		client.local = newLocalGuardEngine(cfg, client.dataDir)
+	}
 	return client
+}
+
+// IsExternal reports whether the client targets an external HTTP AstrLink Guard endpoint.
+func (c *AstrLinkGuardClient) IsExternal() bool {
+	return c != nil && c.cfg.Endpoint != ""
 }
 
 // Prepare loads the in-process model when the guard is enabled.
 func (c *AstrLinkGuardClient) Prepare(ctx context.Context) error {
-	if c == nil || !c.cfg.Enabled || c.local == nil {
+	if c == nil || !c.cfg.Enabled || c.IsExternal() || c.local == nil {
 		return nil
 	}
 	return c.local.Prepare(ctx)
@@ -68,7 +99,13 @@ func (c *AstrLinkGuardClient) Prepare(ctx context.Context) error {
 
 // Download fetches the model files without enabling the engine.
 func (c *AstrLinkGuardClient) Download(ctx context.Context) error {
-	if c == nil || c.local == nil {
+	if c == nil {
+		return errors.New("AstrLink Guard in-process engine is unavailable")
+	}
+	if c.IsExternal() {
+		return errors.New("当前已配置外部 AstrLink Guard 地址，无需下载本地模型")
+	}
+	if c.local == nil {
 		return errors.New("AstrLink Guard in-process engine is unavailable")
 	}
 	return c.local.Download(ctx)
@@ -84,7 +121,13 @@ func (c *AstrLinkGuardClient) DataDir() string {
 
 // AssetsReady reports whether the model files are present and verified.
 func (c *AstrLinkGuardClient) AssetsReady() bool {
-	return c != nil && guardAssetsReady(c.dataDir)
+	if c == nil {
+		return false
+	}
+	if c.IsExternal() {
+		return true
+	}
+	return guardAssetsReady(c.dataDir)
 }
 
 // Close releases the in-process model.
@@ -95,12 +138,118 @@ func (c *AstrLinkGuardClient) Close() error {
 	return c.local.Close()
 }
 
-// Status reports the in-process engine state.
+// Status reports the active engine state.
 func (c *AstrLinkGuardClient) Status() GuardStatus {
-	if c == nil || c.local == nil {
+	if c == nil {
+		return GuardStatus{Mode: "builtin", ModelState: "absent"}
+	}
+	if c.IsExternal() {
+		c.probeMu.RLock()
+		last := c.lastProbe
+		c.probeMu.RUnlock()
+		if last != nil {
+			status := *last
+			status.Enabled = c.cfg.Enabled
+			return status
+		}
+		return GuardStatus{
+			Enabled:       c.cfg.Enabled,
+			Reachable:     true,
+			Mode:          "external",
+			Endpoint:      c.cfg.Endpoint,
+			RuntimeReady:  true,
+			RuntimeDetail: "外部 HTTP 服务",
+			WorkerState:   "external",
+			ModelState:    "ready",
+			Stage:         "外部 HTTP 服务",
+			Engine:        "http",
+		}
+	}
+	if c.local == nil {
 		return GuardStatus{Mode: "builtin", ModelState: "absent"}
 	}
 	return c.local.Status()
+}
+
+// Probe checks the external AstrLink Guard /health endpoint when running in external mode.
+func (c *AstrLinkGuardClient) Probe(ctx context.Context) GuardStatus {
+	if c == nil || !c.IsExternal() {
+		return c.Status()
+	}
+	status := GuardStatus{
+		Enabled:       c.cfg.Enabled,
+		Mode:          "external",
+		Endpoint:      c.cfg.Endpoint,
+		RuntimeDetail: "外部 HTTP 服务",
+		WorkerState:   "external",
+		Engine:        "http",
+	}
+
+	healthURL := deriveGuardHealthURL(c.cfg.Endpoint)
+	probeCtx, cancel := context.WithTimeout(ctx, externalGuardHealthTimeout)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(probeCtx, http.MethodGet, healthURL, nil)
+	if err != nil {
+		status.ModelState = "error"
+		status.Error = err.Error()
+		c.setLastProbe(status)
+		return status
+	}
+
+	client := &http.Client{Timeout: externalGuardHealthTimeout}
+	started := time.Now()
+	resp, err := client.Do(req)
+	if err != nil {
+		status.ModelState = "error"
+		status.Error = err.Error()
+		c.setLastProbe(status)
+		return status
+	}
+	defer func() { _ = resp.Body.Close() }()
+	status.LatencyMs = time.Since(started).Milliseconds()
+
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 256))
+		status.ModelState = "error"
+		status.Error = fmt.Sprintf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+		c.setLastProbe(status)
+		return status
+	}
+
+	var payload struct {
+		Status  string `json:"status"`
+		Model   string `json:"model"`
+		Variant string `json:"variant"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 64*1024)).Decode(&payload); err != nil {
+		status.ModelState = "error"
+		status.Error = fmt.Sprintf("invalid health JSON: %v", err)
+		c.setLastProbe(status)
+		return status
+	}
+
+	reachable := strings.EqualFold(payload.Status, "ok") || payload.Status == ""
+	status.Reachable = reachable
+	status.RuntimeReady = reachable
+	status.Model = payload.Model
+	status.Variant = payload.Variant
+	if reachable {
+		status.ModelState = "ready"
+		status.Stage = "外部服务在线"
+	} else {
+		status.ModelState = "error"
+		status.Error = fmt.Sprintf("guard status %q", payload.Status)
+	}
+	c.setLastProbe(status)
+	return status
+}
+
+func (c *AstrLinkGuardClient) setLastProbe(status GuardStatus) {
+	c.probeMu.Lock()
+	copyStatus := status
+	c.lastProbe = &copyStatus
+	c.probeMu.Unlock()
 }
 
 // guardModeSummary describes the active detection path for startup logs.
@@ -108,18 +257,142 @@ func guardModeSummary(cfg AstrLinkGuardConfig) string {
 	if !cfg.Enabled {
 		return "disabled"
 	}
+	if endpoint := strings.TrimSpace(cfg.Endpoint); endpoint != "" {
+		return fmt.Sprintf("enabled: external http (%s)", endpoint)
+	}
 	return "enabled: in-process go int8"
 }
 
-// Detect runs the in-process model and returns UTF-8 byte spans.
+// Detect runs the in-process model or external HTTP service and returns UTF-8 byte spans.
 func (c *AstrLinkGuardClient) Detect(ctx context.Context, text string) ([]Span, error) {
 	if c == nil || !c.cfg.Enabled || strings.TrimSpace(text) == "" {
 		return nil, nil
+	}
+	if c.IsExternal() {
+		return c.detectExternal(ctx, text)
 	}
 	if c.local == nil {
 		return nil, errGuardNotReady
 	}
 	return c.local.Detect(ctx, text)
+}
+
+type guardDetectRequest struct {
+	Text      string  `json:"text"`
+	Threshold float64 `json:"threshold"`
+}
+
+type guardSpan struct {
+	Start int     `json:"start"`
+	End   int     `json:"end"`
+	Label string  `json:"label"`
+	Score float64 `json:"score"`
+}
+
+type guardDetectResponse struct {
+	Spans      []guardSpan `json:"spans"`
+	OffsetUnit string      `json:"offset_unit,omitempty"`
+}
+
+func (c *AstrLinkGuardClient) detectExternal(ctx context.Context, text string) ([]Span, error) {
+	reqBody, err := json.Marshal(guardDetectRequest{
+		Text:      text,
+		Threshold: c.cfg.Threshold,
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.cfg.Endpoint, bytes.NewReader(reqBody))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+
+	httpClient := c.httpClient
+	if httpClient == nil {
+		httpClient = &http.Client{Timeout: externalGuardDetectTimeout}
+	}
+	resp, err := httpClient.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("astrlink_guard request failed: %w", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+		return nil, fmt.Errorf("astrlink_guard returned HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+
+	var parsed guardDetectResponse
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 4*1024*1024)).Decode(&parsed); err != nil {
+		return nil, fmt.Errorf("astrlink_guard decode failed: %w", err)
+	}
+	if len(parsed.Spans) == 0 {
+		return nil, nil
+	}
+
+	var runeOffsets []int
+	if !strings.EqualFold(parsed.OffsetUnit, "byte") {
+		runeOffsets = buildRuneByteOffsets(text)
+	}
+
+	threshold := c.cfg.Threshold
+	if threshold <= 0 || threshold > 1 {
+		threshold = 0.8
+	}
+
+	out := make([]Span, 0, len(parsed.Spans))
+	for _, sp := range parsed.Spans {
+		if sp.Score < threshold {
+			continue
+		}
+		rawLabel := strings.ToLower(strings.TrimSpace(sp.Label))
+		mappedLabel := mapGuardLabel(sp.Label)
+		if _, ignored := c.skipLabels[rawLabel]; ignored {
+			continue
+		}
+		if _, ignored := c.skipLabels[strings.ToLower(mappedLabel)]; ignored {
+			continue
+		}
+
+		start, end := sp.Start, sp.End
+		if runeOffsets != nil {
+			if start < 0 || end > len(runeOffsets)-1 || start >= end {
+				continue
+			}
+			start = runeOffsets[start]
+			end = runeOffsets[end]
+		} else if start < 0 || end > len(text) || start >= end {
+			continue
+		}
+
+		out = append(out, Span{
+			Start:  start,
+			End:    end,
+			Label:  mappedLabel,
+			Source: "astrlink_guard",
+			Score:  sp.Score,
+		})
+	}
+	return out, nil
+}
+
+func deriveGuardHealthURL(detectEndpoint string) string {
+	trimmed := strings.TrimRight(strings.TrimSpace(detectEndpoint), "/")
+	if strings.HasSuffix(trimmed, "/detect") {
+		return strings.TrimSuffix(trimmed, "/detect") + "/health"
+	}
+	return trimmed + "/health"
+}
+
+func buildRuneByteOffsets(s string) []int {
+	offsets := make([]int, 0, utf8.RuneCountInString(s)+1)
+	for i := range s {
+		offsets = append(offsets, i)
+	}
+	offsets = append(offsets, len(s))
+	return offsets
 }
 
 func mapGuardLabel(label string) string {

@@ -2,6 +2,7 @@ package masking
 
 import (
 	"fmt"
+	"net/url"
 	"regexp"
 	"strings"
 )
@@ -25,9 +26,10 @@ type CustomRule struct {
 	compiled *regexp.Regexp
 }
 
-// AstrLinkGuardConfig configures in-process entity detection.
+// AstrLinkGuardConfig configures in-process or external HTTP entity detection.
 type AstrLinkGuardConfig struct {
 	Enabled    bool     `json:"enabled"`
+	Endpoint   string   `json:"endpoint"`
 	Threshold  float64  `json:"threshold"`
 	FailOpen   bool     `json:"fail_open"`
 	SkipLabels []string `json:"skip_labels"`
@@ -117,6 +119,14 @@ func ValidateConfig(cfg Config) (Config, error) {
 	}
 
 	cfg.GitleaksTOML = strings.TrimSpace(cfg.GitleaksTOML)
+	cfg.AstrLinkGuard.Endpoint = strings.TrimSpace(cfg.AstrLinkGuard.Endpoint)
+	if cfg.AstrLinkGuard.Endpoint != "" {
+		parsed, err := url.Parse(cfg.AstrLinkGuard.Endpoint)
+		if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
+			return cfg, fmt.Errorf("invalid astrlink_guard.endpoint %q: must be an http or https URL", cfg.AstrLinkGuard.Endpoint)
+		}
+		cfg.AstrLinkGuard.Endpoint = strings.TrimRight(cfg.AstrLinkGuard.Endpoint, "/")
+	}
 	if cfg.AstrLinkGuard.Threshold <= 0 || cfg.AstrLinkGuard.Threshold > 1.0 {
 		cfg.AstrLinkGuard.Threshold = 0.8
 	}

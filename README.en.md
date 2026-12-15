@@ -184,6 +184,7 @@ Open the **"规则与策略配置 -> AstrLink Guard 实体识别"** card in the 
 
 - Model files are verified with SHA-256; enabling is blocked until the download is complete and valid, and requests fail open when the download fails or the model is not ready.
 - Inference is pure Go and supports Windows, macOS, and Linux on amd64/arm64.
+- Optionally configure an external model request URL (`astrlink_guard.endpoint`) in the panel to call an external HTTP service (`POST /detect` and `GET /health`) without downloading local model files.
 
 ---
 

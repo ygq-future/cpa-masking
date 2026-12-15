@@ -1326,6 +1326,7 @@
                 <p class="section-card-desc">本地运行 QuantumNous/astrlink-guard INT8 模型，识别人名、地址、账号与出生日期；下载并校验模型后启用。</p>
               </div>
               <div class="section-card-actions">
+                <button type="button" id="btnGuardHealth" class="btn btn-secondary btn-sm" onclick="checkGuardHealth()" hidden>测试连接</button>
                 <button type="button" id="btnGuardDownload" class="btn btn-secondary btn-sm" onclick="downloadGuardModel()" hidden>下载模型</button>
                 <span id="guardConnBadge" class="badge">未启用</span>
               </div>
@@ -1341,7 +1342,7 @@
             <div class="field-list">
               <div class="field-row split-control">
                 <div class="field-copy">
-                  <label class="field-title" for="cfgGuardEnabled">启用本地实体识别</label>
+                  <label class="field-title" for="cfgGuardEnabled">启用实体识别</label>
                   <span id="guardEnableHint" class="field-hint">先下载并校验模型，再启用；启用时加载模型，模型不可用时自动放行</span>
                 </div>
                 <div class="field-control">
@@ -1349,6 +1350,16 @@
                     <input type="checkbox" id="cfgGuardEnabled" onchange="onConfigFormInput()">
                     <span class="toggle-slider"></span>
                   </label>
+                </div>
+              </div>
+
+              <div class="field-row split-control">
+                <div class="field-copy">
+                  <label class="field-title" for="cfgGuardEndpoint">外部模型请求地址（可选）</label>
+                  <span class="field-hint field-hint-mono">留空使用本地 Go INT8 模型；填写后将请求外部 HTTP 服务（如 http://127.0.0.1:8765/detect）</span>
+                </div>
+                <div class="field-control">
+                  <input type="text" id="cfgGuardEndpoint" class="cp-input cp-input-full" placeholder="例如 http://127.0.0.1:8765/detect（留空使用本地模型）" oninput="onGuardEndpointInput()">
                 </div>
               </div>
 
@@ -2263,6 +2274,7 @@
         gitleaks_toml: String(c.gitleaks_toml || "").trim(),
         astrlink_guard: {
           enabled: Boolean(g.enabled),
+          endpoint: String(g.endpoint || "").trim(),
           threshold: thr,
           fail_open: true,
           skip_labels: normalizeStrArray(g.skip_labels)
@@ -2296,6 +2308,8 @@
       el("cfgGitleaksToml").value = normalized.gitleaks_toml;
       el("cfgVaultMaxEntries").value = String(normalized.vault_max_entries);
       el("cfgGuardEnabled").checked = normalized.astrlink_guard.enabled;
+      el("cfgGuardEndpoint").value = normalized.astrlink_guard.endpoint;
+      syncGuardEndpointControls();
 
       renderChipEditor("chipRedactWords", "redact_words", "输入敏感词后按回车，如 Nightjar");
       renderChipEditor("chipAllowlist", "allowlist", "输入放行原文后按回车，如 team@example.com");
@@ -2319,11 +2333,40 @@
       base.vault_max_entries = Math.max(100, parseInt(el("cfgVaultMaxEntries").value || "10000", 10) || 10000);
       base.astrlink_guard = {
         enabled: el("cfgGuardEnabled").checked,
+        endpoint: el("cfgGuardEndpoint") ? el("cfgGuardEndpoint").value.trim() : String(prevGuard.endpoint || "").trim(),
         threshold: typeof prevGuard.threshold === "number" ? prevGuard.threshold : 0.8,
         fail_open: true,
         skip_labels: (draftConfig && draftConfig.astrlink_guard && draftConfig.astrlink_guard.skip_labels) || []
       };
       return normalizeConfig(base);
+    }
+
+    function syncGuardEndpointControls() {
+      const endpointEl = el("cfgGuardEndpoint");
+      if (!endpointEl) return;
+      const endpoint = endpointEl.value.trim();
+      const enableToggle = el("cfgGuardEnabled");
+      const enableHint = el("guardEnableHint");
+      const downloadBtn = el("btnGuardDownload");
+      const healthBtn = el("btnGuardHealth");
+      const savedEndpoint = (savedConfigSnapshot && savedConfigSnapshot.astrlink_guard && savedConfigSnapshot.astrlink_guard.endpoint) || "";
+
+      if (endpoint) {
+        if (enableToggle) enableToggle.disabled = false;
+        if (enableHint) enableHint.textContent = "已配置外部地址，启用后将请求外部 HTTP 服务；不可用时自动放行";
+        if (downloadBtn) downloadBtn.hidden = true;
+        if (healthBtn) healthBtn.hidden = !savedEndpoint || savedEndpoint !== endpoint;
+      } else {
+        if (healthBtn) healthBtn.hidden = true;
+        if (dashboardData && dashboardData.guard) {
+          renderGuardPanel(dashboardData.guard);
+        }
+      }
+    }
+
+    function onGuardEndpointInput() {
+      syncGuardEndpointControls();
+      onConfigFormInput();
     }
 
     function isConfigDirty() {
@@ -2368,7 +2411,7 @@
     async function saveConfig() {
       flushPendingChipInputs();
       const payload = readConfigFormState();
-      if (payload.astrlink_guard.enabled) {
+      if (payload.astrlink_guard.enabled && !payload.astrlink_guard.endpoint) {
         const state = (dashboardData && dashboardData.guard && dashboardData.guard.model_state) || "absent";
         if (state !== "downloaded" && state !== "ready") {
           showToast("请先下载并校验模型，再启用本地实体识别", "error");
@@ -2390,7 +2433,7 @@
         });
         applyConfigToForm(res.config || payload);
         await loadDashboard(true);
-        if (payload.astrlink_guard.enabled) await pollGuardReady();
+        if (payload.astrlink_guard.enabled && !payload.astrlink_guard.endpoint) await pollGuardReady();
         showToast("配置已保存并立即生效", "success");
       } catch (err) {
         if (err.status !== 401) showToast("保存失败：" + err.message, "error");
@@ -2419,7 +2462,13 @@
       metaParts.push('<span>' + escHtml(actInfo.text) + '</span>');
       metaParts.push('<span>内存映射 ' + (vaultEntries || 0) + ' 条</span>');
       if (cfg && cfg.astrlink_guard && cfg.astrlink_guard.enabled) {
-        if (guard && guard.model_state === "ready") {
+        if (guard && guard.mode === "external") {
+          if (guard.reachable !== false && guard.model_state !== "error") {
+            metaParts.push('<span class="meta-ok">AstrLink Guard 外部服务</span>');
+          } else {
+            metaParts.push('<span class="meta-warn">AstrLink Guard 外部服务异常</span>');
+          }
+        } else if (guard && guard.model_state === "ready") {
           metaParts.push('<span class="meta-ok">AstrLink Guard 就绪</span>');
         } else if (guard && guard.model_state === "downloaded") {
           metaParts.push('<span class="meta-ok">AstrLink Guard 模型已下载</span>');
@@ -2438,32 +2487,62 @@
       const g = guard || {};
       const cfg = (dashboardData && dashboardData.config) || savedConfigSnapshot || {};
       const enabled = typeof g.enabled === "boolean" ? g.enabled : Boolean(cfg.astrlink_guard && cfg.astrlink_guard.enabled);
+      const isExternal = g.mode === "external";
       const state = g.model_state || "absent";
-      const canEnable = state === "downloaded" || state === "ready";
+      const canEnable = isExternal || state === "downloaded" || state === "ready";
 
       const gAccent = el("guardAccentBar");
       const gConnBadge = el("guardConnBadge");
       const valStatus = el("valGuardStatus");
       const valDesc = el("valGuardDesc");
       const downloadBtn = el("btnGuardDownload");
+      const healthBtn = el("btnGuardHealth");
       const enableToggle = el("cfgGuardEnabled");
       const enableHint = el("guardEnableHint");
+      const endpointEl = el("cfgGuardEndpoint");
+      const draftEndpoint = endpointEl ? endpointEl.value.trim() : "";
 
       if (downloadBtn) {
-        downloadBtn.hidden = state === "ready";
+        downloadBtn.hidden = isExternal || Boolean(draftEndpoint) || state === "ready";
         downloadBtn.disabled = state === "downloading" || state === "loading";
         downloadBtn.textContent = state === "incomplete" || state === "error" ? "重新下载" : "下载模型";
       }
+      if (healthBtn) {
+        healthBtn.hidden = !isExternal || (endpointEl && draftEndpoint !== (g.endpoint || ""));
+      }
       if (enableToggle) {
-        enableToggle.disabled = !canEnable && !enabled;
+        enableToggle.disabled = !canEnable && !enabled && !draftEndpoint;
       }
       if (enableHint) {
-        enableHint.textContent = !canEnable && !enabled
-          ? "先下载并校验模型，再启用"
-          : "启用时加载模型；模型不可用时自动放行";
+        if (draftEndpoint || isExternal) {
+          enableHint.textContent = "已配置外部地址，启用后将请求外部 HTTP 服务；不可用时自动放行";
+        } else {
+          enableHint.textContent = !canEnable && !enabled
+            ? "先下载并校验模型，再启用"
+            : "启用时加载模型；模型不可用时自动放行";
+        }
       }
 
-      if (!enabled) {
+      if (isExternal) {
+        const endpoint = g.endpoint || (cfg.astrlink_guard && cfg.astrlink_guard.endpoint) || "";
+        const reachable = g.reachable !== false && state !== "error";
+        if (!enabled) {
+          if (valStatus) valStatus.textContent = "外部服务已配置";
+          if (valDesc) valDesc.textContent = endpoint || "外部 HTTP 服务";
+          if (gAccent) gAccent.style.setProperty("--cell-accent", "var(--text-quaternary)");
+          if (gConnBadge) { gConnBadge.className = "badge"; gConnBadge.textContent = "未启用"; }
+        } else if (reachable) {
+          if (valStatus) valStatus.textContent = "已启用（外部）";
+          if (valDesc) valDesc.textContent = (g.latency_ms ? g.latency_ms + "ms · " : "") + endpoint;
+          if (gAccent) gAccent.style.setProperty("--cell-accent", "var(--viz-success)");
+          if (gConnBadge) { gConnBadge.className = "badge badge-ok"; gConnBadge.textContent = "外部在线"; }
+        } else {
+          if (valStatus) valStatus.textContent = "外部服务不可达";
+          if (valDesc) valDesc.textContent = g.error || endpoint;
+          if (gAccent) gAccent.style.setProperty("--cell-accent", "var(--amber-color)");
+          if (gConnBadge) { gConnBadge.className = "badge badge-err"; gConnBadge.textContent = "不可达"; }
+        }
+      } else if (!enabled) {
         if (state === "ready") {
           if (valStatus) valStatus.textContent = "模型已就绪";
           if (valDesc) valDesc.textContent = "启用后立即加载本地 Go 模型";
@@ -2506,7 +2585,12 @@
 
       const summaryEl = el("guardEngineSummary");
       if (summaryEl) {
-        if (state === "ready") summaryEl.textContent = "Go INT8 · QuantumNous/astrlink-guard · 阈值 " + (cfg.astrlink_guard && cfg.astrlink_guard.threshold || 0.8);
+        if (isExternal) {
+          const endpoint = g.endpoint || (cfg.astrlink_guard && cfg.astrlink_guard.endpoint) || "";
+          const modelInfo = g.model ? " · " + g.model + (g.variant ? " (" + g.variant + ")" : "") : "";
+          const latencyInfo = g.latency_ms ? " · " + g.latency_ms + "ms" : "";
+          summaryEl.textContent = "外部 HTTP · " + endpoint + modelInfo + latencyInfo + " · 阈值 " + (cfg.astrlink_guard && cfg.astrlink_guard.threshold || 0.8);
+        } else if (state === "ready") summaryEl.textContent = "Go INT8 · QuantumNous/astrlink-guard · 阈值 " + (cfg.astrlink_guard && cfg.astrlink_guard.threshold || 0.8);
         else if (state === "downloaded") summaryEl.textContent = "模型已下载 · 启用后加载";
         else if (state === "downloading") summaryEl.textContent = (g.stage || "下载模型") + " · " + Number(g.progress || 0) + "%";
         else if (state === "loading") summaryEl.textContent = "加载模型…";
@@ -2542,6 +2626,24 @@
           else if (status.error) showToast("AstrLink Guard：" + status.error, "error");
           return;
         }
+      }
+    }
+
+    async function checkGuardHealth() {
+      const btn = el("btnGuardHealth");
+      if (btn) btn.disabled = true;
+      try {
+        const status = await apiFetch(MGMT_BASE + "/guard/health", { method: "POST" });
+        renderGuardPanel(status);
+        if (status.reachable) {
+          showToast("外部 AstrLink Guard 连接正常" + (status.latency_ms ? " (" + status.latency_ms + "ms)" : ""), "success");
+        } else {
+          showToast("外部 AstrLink Guard 不可达：" + (status.error || "未知错误"), "error");
+        }
+      } catch (err) {
+        if (err.status !== 401) showToast("测试连接失败：" + err.message, "error");
+      } finally {
+        if (btn) btn.disabled = false;
       }
     }
 

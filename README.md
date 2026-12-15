@@ -184,6 +184,7 @@ plugins:
 
 - 模型文件使用 SHA-256 校验；未下载、下载不完整或校验未通过时无法启用，下载失败或模型未就绪时自动 Fail-Open 放行。
 - 推理为纯 Go 实现，支持 Windows、macOS 与 Linux 的 amd64/arm64。
+- 也可在面板中配置「外部模型请求地址」（`astrlink_guard.endpoint`），填写后将直接请求外部 HTTP 服务（`POST /detect` 与 `GET /health`），无需下载本地模型。
 
 ---
 

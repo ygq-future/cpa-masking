@@ -340,7 +340,7 @@ func (s *Service) ReconfigureWithDataDir(cfg Config, pluginDir, dataDir string) 
 
 // prepareGuard loads the in-process model without blocking request handling.
 func (s *Service) prepareGuard(client *AstrLinkGuardClient) {
-	if client == nil || !client.cfg.Enabled {
+	if client == nil || !client.cfg.Enabled || client.IsExternal() {
 		return
 	}
 	go func() {
@@ -373,13 +373,13 @@ func (s *Service) UpdateConfig(cfg Config) error {
 	if err != nil {
 		return err
 	}
-	if normalized.AstrLinkGuard.Enabled {
+	if normalized.AstrLinkGuard.Enabled && normalized.AstrLinkGuard.Endpoint == "" {
 		ready := guardAssetsReady(s.DataDir())
 		if !ready {
 			s.mu.RLock()
 			current := s.guard
 			s.mu.RUnlock()
-			ready = current != nil && current.AssetsReady()
+			ready = current != nil && !current.IsExternal() && current.AssetsReady()
 		}
 		if !ready {
 			s.logf("warn", "cpa-masking AstrLink Guard enable rejected: data_dir=%q assets missing", s.DataDir())
@@ -396,6 +396,9 @@ func (s *Service) StartGuardDownload() (GuardStatus, error) {
 	s.mu.RUnlock()
 	if guard == nil {
 		return GuardStatus{}, errors.New("AstrLink Guard is not initialized")
+	}
+	if guard.IsExternal() {
+		return GuardStatus{}, errors.New("当前已配置外部 AstrLink Guard 地址，无需下载本地模型")
 	}
 	status := guard.Status()
 	if status.ModelState == "downloading" || status.ModelState == "downloaded" || status.ModelState == "ready" {
@@ -458,14 +461,19 @@ func (s *Service) ClearHistory() error {
 	return history.Clear()
 }
 
-// GuardStatus reports the in-process guard state.
-func (s *Service) GuardStatus(_ context.Context, _ bool) GuardStatus {
+// GuardStatus reports the active guard state.
+func (s *Service) GuardStatus(ctx context.Context, probe bool) GuardStatus {
 	cfg := s.Config().AstrLinkGuard
 	s.mu.RLock()
 	guard := s.guard
 	s.mu.RUnlock()
 	if guard != nil {
-		status := guard.Status()
+		var status GuardStatus
+		if probe && guard.IsExternal() {
+			status = guard.Probe(ctx)
+		} else {
+			status = guard.Status()
+		}
 		status.Enabled = cfg.Enabled
 		return status
 	}
