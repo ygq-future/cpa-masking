@@ -19,8 +19,8 @@ const (
 	ABIVersion = 1
 	// SchemaVersion tracks the RPC JSON contract exchanged at plugin.register.
 	SchemaVersion = 6
-	// Name is the default plugin ID.
-	Name = masking.PluginID
+	// DisplayName is the human-readable plugin name shown by the CPA management center.
+	DisplayName = "CPA Masking"
 	// MaxRPCPayload caps single RPC frame allocations at 64 MiB.
 	MaxRPCPayload = 64 << 20
 )
@@ -377,7 +377,7 @@ func registrationResult() registration {
 	return registration{
 		SchemaVersion: SchemaVersion,
 		Metadata: metadata{
-			Name:             Name,
+			Name:             DisplayName,
 			Version:          cpamasking.Version(),
 			Author:           "ygq-future",
 			GitHubRepository: "https://github.com/ygq-future/cpa-masking",
