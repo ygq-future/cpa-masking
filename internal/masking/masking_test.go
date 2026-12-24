@@ -17,14 +17,14 @@ func TestMaskAndRestoreRoundTrip(t *testing.T) {
 	cfg.RedactSecrets = true
 	cfg.RedactPersonal = true
 	cfg.RedactWords = []string{"Nightjar"}
-	cfg.Allowlist = []string{"team@example.com"}
+	cfg.Allowlist = []string{"team@acme-corp.cn"}
 
 	svc, err := NewService(cfg, "", nil)
 	if err != nil {
 		t.Fatalf("NewService error: %v", err)
 	}
 
-	reqBody := `{"model":"gpt-4o","messages":[{"role":"user","content":"Deploy Nightjar with OPENAI_API_KEY=sk-proj-8fK2mQx7Lp4Rt9Vw3Yz6Ab1Cd and mail li.wei@acme-corp.cn or team@example.com, call 13800138000."}]}`
+	reqBody := `{"model":"gpt-4o","messages":[{"role":"user","content":"Deploy Nightjar with OPENAI_API_KEY=sk-proj-8fK2mQx7Lp4Rt9Vw3Yz6Ab1Cd and mail li.wei@acme-corp.cn or team@acme-corp.cn, call 13800138000."}]}`
 	res, err := svc.InterceptRequest(context.Background(), RequestInterceptRequest{
 		RequestID:    "req-1",
 		SourceFormat: "openai",
@@ -44,7 +44,7 @@ func TestMaskAndRestoreRoundTrip(t *testing.T) {
 			t.Errorf("secret %q leaked into masked request: %s", secret, maskedJSON)
 		}
 	}
-	if !strings.Contains(maskedJSON, "team@example.com") {
+	if !strings.Contains(maskedJSON, "team@acme-corp.cn") {
 		t.Errorf("allowlisted email should not be masked: %s", maskedJSON)
 	}
 
@@ -107,25 +107,25 @@ func TestEmailDoesNotAbsorbFilenameSuffix(t *testing.T) {
 	}{
 		{
 			name:     "hex id with json extension",
-			input:    "attachment: alice@example.com-77776fcfbd352900.json",
-			rawEmail: "alice@example.com",
+			input:    "attachment: alice@acme-corp.cn-77776fcfbd352900.json",
+			rawEmail: "alice@acme-corp.cn",
 			keep:     "-77776fcfbd352900.json",
 		},
 		{
 			name:     "pdf extension",
-			input:    "attachment: report@example.com.pdf",
-			rawEmail: "report@example.com",
+			input:    "attachment: report@acme-corp.cn.pdf",
+			rawEmail: "report@acme-corp.cn",
 			keep:     ".pdf",
 		},
 		{
 			name:     "hyphenated domain stays intact",
-			input:    "contact bob@sub-domain.example.org today",
-			rawEmail: "bob@sub-domain.example.org",
+			input:    "contact bob@sub-domain.acme-corp.cn today",
+			rawEmail: "bob@sub-domain.acme-corp.cn",
 		},
 		{
 			name:     "plain address",
-			input:    "contact alice@example.com today",
-			rawEmail: "alice@example.com",
+			input:    "contact alice@acme-corp.cn today",
+			rawEmail: "alice@acme-corp.cn",
 		},
 	}
 
@@ -157,6 +157,73 @@ func TestEmailDoesNotAbsorbFilenameSuffix(t *testing.T) {
 				t.Errorf("filename tail %q should stay visible: %s", tc.keep, masked)
 			}
 		})
+	}
+}
+
+func TestEmailRuleIgnoresNonAddressMatches(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.RedactPersonal = true
+	svc, err := NewService(cfg, "", nil)
+	if err != nil {
+		t.Fatalf("NewService error: %v", err)
+	}
+
+	for _, input := range []string{
+		"GOROOT=D:/cache/golang.org/toolchain@v0.0.1-go1.24.3.windows-amd64/bin/go",
+		"cache/golang.org/toolchain@v0.0.1-go1.26.0.windows-amd64",
+		"pkg@1.24.3.windows-amd64",
+		"attachment@2x.png",
+		"contact alice@host.invalid",
+		"contact alice@host.example",
+		"contact alice@host.local",
+		"contact alice@example.com",
+		"contact bob@example.org",
+		"contact carol@example.net",
+		"contact dave@sub.example.com",
+	} {
+		body, err := json.Marshal(map[string]any{
+			"model": "gpt-4o",
+			"messages": []any{
+				map[string]any{"role": "user", "content": input},
+			},
+		})
+		if err != nil {
+			t.Fatalf("marshal request: %v", err)
+		}
+		res, err := svc.InterceptRequest(context.Background(), RequestInterceptRequest{
+			RequestID:    "version-coordinate",
+			SourceFormat: "openai",
+			Model:        "gpt-4o",
+			Body:         body,
+		}, true)
+		if err != nil {
+			t.Fatalf("InterceptRequest error: %v", err)
+		}
+		if len(res.Body) != 0 {
+			t.Errorf("version coordinate should not be masked: input=%q got=%s", input, res.Body)
+		}
+	}
+
+	numericDomainBody, err := json.Marshal(map[string]any{
+		"model": "gpt-4o",
+		"messages": []any{
+			map[string]any{"role": "user", "content": "contact alice@163.com"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("marshal numeric-domain request: %v", err)
+	}
+	res, err := svc.InterceptRequest(context.Background(), RequestInterceptRequest{
+		RequestID:    "numeric-domain-email",
+		SourceFormat: "openai",
+		Model:        "gpt-4o",
+		Body:         numericDomainBody,
+	}, true)
+	if err != nil {
+		t.Fatalf("InterceptRequest numeric-domain error: %v", err)
+	}
+	if len(res.Body) == 0 || strings.Contains(string(res.Body), "alice@163.com") {
+		t.Errorf("numeric-domain email should still be masked: %s", res.Body)
 	}
 }
 

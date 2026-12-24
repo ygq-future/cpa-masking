@@ -85,13 +85,16 @@ func NewRedactor(cfg Config, vault *Vault, guard *AstrLinkGuardClient, gitleaks 
 var (
 	reURLBasicAuthPassword = regexp.MustCompile(`[a-zA-Z][a-zA-Z0-9+\-.]*://[^/\s:@]+:([^/\s]{4,})@[^/\s@:/]+`)
 
-	reEmail    = regexp.MustCompile(`\b[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}\b`)
-	reCNPhone  = regexp.MustCompile(`(?:\+86[\s\-]?)?(1[3-9]\d{9})`)
-	reCNIDCard = regexp.MustCompile(`([1-9]\d{5}(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\d{3}[\dXx])`)
-	reBankCard = regexp.MustCompile(`\b(\d{16,19})\b`)
-	reUSSSN    = regexp.MustCompile(`\b(\d{3}-\d{2}-\d{4})\b`)
-	reIPv4     = regexp.MustCompile(`\b((?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(?:\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3})\b`)
-	rePhoneCtx = regexp.MustCompile(`(?i)(?:order_id|trace|req|request_id|订单号|/users/|bytes|条|\$)\s*[:=]?\s*$`)
+	reEmail = regexp.MustCompile(`\b[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}\b`)
+	// reVersionDomainPrefix matches package/toolchain version coordinates such as
+	// "toolchain@v0.0.1-go1.24.3" that the address pattern also accepts.
+	reVersionDomainPrefix = regexp.MustCompile(`(?i)^v?\d+(?:\.\d+)+`)
+	reCNPhone             = regexp.MustCompile(`(?:\+86[\s\-]?)?(1[3-9]\d{9})`)
+	reCNIDCard            = regexp.MustCompile(`([1-9]\d{5}(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\d{3}[\dXx])`)
+	reBankCard            = regexp.MustCompile(`\b(\d{16,19})\b`)
+	reUSSSN               = regexp.MustCompile(`\b(\d{3}-\d{2}-\d{4})\b`)
+	reIPv4                = regexp.MustCompile(`\b((?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(?:\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3})\b`)
+	rePhoneCtx            = regexp.MustCompile(`(?i)(?:order_id|trace|req|request_id|订单号|/users/|bytes|条|\$)\s*[:=]?\s*$`)
 )
 
 // emailFileExtensions recognizes filename tails that the address pattern can
@@ -158,6 +161,51 @@ func validEmailDomainTail(domain string) bool {
 	return true
 }
 
+var reservedEmailDomains = []string{"example.com", "example.net", "example.org"}
+
+func isReservedEmailDomain(domain string) bool {
+	domain = strings.ToLower(domain)
+	for _, reserved := range reservedEmailDomains {
+		if domain == reserved || strings.HasSuffix(domain, "."+reserved) {
+			return true
+		}
+	}
+	return false
+}
+
+// validEmailDomain rejects package/toolchain version coordinates, reserved
+// documentation domains, non-public suffixes, and malformed labels that the
+// address pattern can match without being an email domain.
+func validEmailDomain(domain string) bool {
+	if domain == "" || reVersionDomainPrefix.MatchString(domain) || isReservedEmailDomain(domain) {
+		return false
+	}
+	labels := strings.Split(domain, ".")
+	if _, ok := publicTLDs[strings.ToLower(labels[len(labels)-1])]; !ok {
+		return false
+	}
+	numericLabels := 0
+	for i, label := range labels {
+		if label == "" || label[0] == '-' || label[len(label)-1] == '-' {
+			return false
+		}
+		if i == len(labels)-1 || !allDigits(label) {
+			continue
+		}
+		numericLabels++
+	}
+	return numericLabels < 2
+}
+
+func allDigits(s string) bool {
+	for i := range len(s) {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return len(s) > 0
+}
+
 // RedactText scans text, applies rules and optional AstrLink Guard, and returns masked text + detections.
 func (r *Redactor) RedactText(ctx context.Context, text string) (string, []Detection, error) {
 	masked, detections, _, _, err := r.redactWithDetails(ctx, text)
@@ -197,7 +245,13 @@ func (r *Redactor) redactWithDetails(ctx context.Context, text string) (string, 
 
 	if r.cfg.RedactPersonal {
 		for _, m := range reEmail.FindAllStringIndex(text, -1) {
-			spans = append(spans, Span{Start: m[0], End: m[0] + endEmailWithin(text[m[0]:m[1]]), Label: "EMAIL", Source: "rule:email", Score: 1.0})
+			end := m[0] + endEmailWithin(text[m[0]:m[1]])
+			candidate := text[m[0]:end]
+			at := strings.LastIndexByte(candidate, '@')
+			if at < 0 || !validEmailDomain(candidate[at+1:]) {
+				continue
+			}
+			spans = append(spans, Span{Start: m[0], End: end, Label: "EMAIL", Source: "rule:email", Score: 1.0})
 		}
 		for _, m := range reCNPhone.FindAllStringSubmatchIndex(text, -1) {
 			if len(m) >= 4 && m[2] >= 0 && hasASCIIAlnumBoundary(text, m[0], m[1]) {
