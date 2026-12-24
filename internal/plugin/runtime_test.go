@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"cpa-masking/internal/masking"
 	"cpa-masking/internal/plugin"
@@ -78,6 +79,7 @@ func TestRuntimeLifecycleAndManagementRPC(t *testing.T) {
 		"request_lifecycle_plugin",
 		"response_interceptor",
 		"response_stream_interceptor",
+		"usage_plugin",
 		"management_api",
 	} {
 		if !reg.Capabilities[capKey] {
@@ -155,6 +157,7 @@ func TestRuntimeLifecycleAndManagementRPC(t *testing.T) {
 	reqJSON := []byte(`{"model":"gpt-4o","messages":[{"role":"user","content":"token ` + secret + `"}]}`)
 	reqEnv := callRPC(t, rt, "request.intercept_before", masking.RequestInterceptRequest{
 		RequestID:    "rpc-1",
+		TraceID:      "trace-rpc-1",
 		SourceFormat: "openai",
 		Model:        "gpt-4o",
 		Body:         reqJSON,
@@ -168,31 +171,6 @@ func TestRuntimeLifecycleAndManagementRPC(t *testing.T) {
 	}
 	if len(reqRes.Body) == 0 || strings.Contains(string(reqRes.Body), secret) {
 		t.Fatalf("expected masked request body without secret, got: %s", string(reqRes.Body))
-	}
-
-	histEnv := callRPC(t, rt, "management.handle", map[string]any{
-		"Method": http.MethodGet,
-		"Path":   masking.MgmtBase + "/history",
-	})
-	if !histEnv.OK {
-		t.Fatalf("GET history failed: %+v", histEnv.Error)
-	}
-	var histMgmt struct {
-		StatusCode int    `json:"StatusCode"`
-		Body       []byte `json:"Body"`
-	}
-	if err := json.Unmarshal(histEnv.Result, &histMgmt); err != nil {
-		t.Fatalf("unmarshal history mgmt response: %v", err)
-	}
-	var histPayload struct {
-		Entries []masking.HistoryEntry `json:"entries"`
-		Total   int                    `json:"total"`
-	}
-	if err := json.Unmarshal(histMgmt.Body, &histPayload); err != nil {
-		t.Fatalf("unmarshal history payload: %v", err)
-	}
-	if histPayload.Total != 1 || histPayload.Entries[0].Original != secret || histPayload.Entries[0].Count != 1 {
-		t.Fatalf("unexpected history payload: %+v", histPayload)
 	}
 
 	respEnv := callRPC(t, rt, "response.intercept_after", masking.ResponseInterceptRequest{
@@ -209,6 +187,77 @@ func TestRuntimeLifecycleAndManagementRPC(t *testing.T) {
 	}
 	if !strings.Contains(string(respRes.Body), secret) {
 		t.Fatalf("expected secret restored in response, got: %s", string(respRes.Body))
+	}
+
+	// 5b. request.complete and usage.handle populate the request record on the dashboard.
+	completeEnv := callRPC(t, rt, "request.complete", masking.RequestCompletion{
+		RequestID: "rpc-1", TraceID: "trace-rpc-1", Outcome: "succeeded", StatusCode: http.StatusOK, CompletedAt: time.Now(),
+	})
+	if !completeEnv.OK {
+		t.Fatalf("request.complete failed: %+v", completeEnv.Error)
+	}
+	usageEnv := callRPC(t, rt, "usage.handle", masking.UsageRecord{
+		RequestID: "exec-rpc-1",
+		TraceID:   "trace-rpc-1",
+		Detail:    masking.UsageDetail{InputTokens: 321, OutputTokens: 123, TotalTokens: 444},
+	})
+	if !usageEnv.OK {
+		t.Fatalf("usage.handle failed: %+v", usageEnv.Error)
+	}
+	histEnv := callRPC(t, rt, "management.handle", map[string]any{
+		"Method": http.MethodGet,
+		"Path":   masking.MgmtBase + "/history",
+	})
+	if !histEnv.OK {
+		t.Fatalf("GET history failed: %+v", histEnv.Error)
+	}
+	var histMgmt struct {
+		StatusCode int    `json:"StatusCode"`
+		Body       []byte `json:"Body"`
+	}
+	if err := json.Unmarshal(histEnv.Result, &histMgmt); err != nil {
+		t.Fatalf("unmarshal history mgmt response: %v", err)
+	}
+	var histPayload struct {
+		Requests []masking.RequestRecord `json:"requests"`
+		Total    int                     `json:"total"`
+	}
+	if err := json.Unmarshal(histMgmt.Body, &histPayload); err != nil {
+		t.Fatalf("unmarshal history payload: %v", err)
+	}
+	if histPayload.Total != 1 || len(histPayload.Requests) != 1 || histPayload.Requests[0].RequestID != "rpc-1" || histPayload.Requests[0].InputTokens != 321 {
+		t.Fatalf("unexpected history request payload: %+v", histPayload)
+	}
+	dashEnv := callRPC(t, rt, "management.handle", map[string]any{
+		"Method": http.MethodGet,
+		"Path":   masking.MgmtBase + "/dashboard",
+	})
+	if !dashEnv.OK {
+		t.Fatalf("GET dashboard failed: %+v", dashEnv.Error)
+	}
+	var dashMgmt struct {
+		StatusCode int    `json:"StatusCode"`
+		Body       []byte `json:"Body"`
+	}
+	if err := json.Unmarshal(dashEnv.Result, &dashMgmt); err != nil {
+		t.Fatalf("unmarshal dashboard mgmt response: %v", err)
+	}
+	var dash masking.DashboardResponse
+	if err := json.Unmarshal(dashMgmt.Body, &dash); err != nil {
+		t.Fatalf("unmarshal dashboard payload: %v", err)
+	}
+	if len(dash.Stats.Requests) != 1 {
+		t.Fatalf("expected 1 request record in dashboard, got %+v", dash.Stats.Requests)
+	}
+	rec := dash.Stats.Requests[0]
+	if rec.RequestID != "rpc-1" || rec.InputTokens != 321 || rec.OutputTokens != 123 || rec.TotalTokens != 444 || !rec.UsageReported {
+		t.Fatalf("unexpected request token accounting: %+v", rec)
+	}
+	if rec.GuardCalled {
+		t.Fatalf("expected Guard to be uncalled by default, got %+v", rec)
+	}
+	if len(rec.Items) != 1 || rec.Items[0].Original != secret || rec.Items[0].Placeholder == "" {
+		t.Fatalf("unexpected request masked items: %+v", rec.Items)
 	}
 
 	// 6. Invalid config.json rejects reconfigure and keeps existing config active.

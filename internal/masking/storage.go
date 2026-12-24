@@ -216,7 +216,7 @@ func LoadStatsFile(path string) (StatsSnapshot, bool, error) {
 		RestoredPlaceholders: doc.RestoredPlaceholders,
 		ByLabel:              byLabel,
 		BySource:             bySource,
-		Recent:               []RecentEvent{},
+		Requests:             []RequestRecord{},
 	}, true, nil
 }
 

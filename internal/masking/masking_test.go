@@ -3,13 +3,16 @@ package masking
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 )
 
 func TestMaskAndRestoreRoundTrip(t *testing.T) {
@@ -847,7 +850,7 @@ func TestCustomRulePrefixSpecialChars(t *testing.T) {
 	}
 }
 
-func TestPersistentStorageAndDeduplicatedHistory(t *testing.T) {
+func TestPersistentStorageAndRequestRecords(t *testing.T) {
 	dataDir := t.TempDir()
 	svc, err := NewServiceWithDataDir(DefaultConfig(), "", dataDir, nil)
 	if err != nil {
@@ -856,9 +859,12 @@ func TestPersistentStorageAndDeduplicatedHistory(t *testing.T) {
 
 	var firstMasked []byte
 	for i := range 5 {
+		reqID := "hist-req-" + string(rune('a'+i))
+		traceID := "trace-hist-" + string(rune('a'+i))
 		body := []byte(`{"model":"gpt-4o","messages":[{"role":"user","content":"call 13800138000 and 13800138000"}]}`)
 		res, iErr := svc.InterceptRequest(context.Background(), RequestInterceptRequest{
-			RequestID:    "hist-req-" + string(rune('a'+i)),
+			RequestID:    reqID,
+			TraceID:      traceID,
 			SourceFormat: "openai",
 			Model:        "gpt-4o",
 			Body:         body,
@@ -869,15 +875,45 @@ func TestPersistentStorageAndDeduplicatedHistory(t *testing.T) {
 		if i == 0 {
 			firstMasked = res.Body
 		}
+		svc.HandleRequestComplete(RequestCompletion{
+			RequestID: reqID, TraceID: traceID, Outcome: "succeeded", CompletedAt: time.Now(),
+		})
 	}
-	svc.Close()
 
-	entries, total := svc.History(100, "")
-	if total != 1 || len(entries) != 1 {
-		t.Fatalf("expected 1 deduplicated history entry, got total=%d entries=%+v", total, entries)
+	requests, total := svc.RequestHistory(100, 0, "")
+	if total != 5 || len(requests) != 5 {
+		t.Fatalf("expected 5 request records in history, got total=%d len=%d", total, len(requests))
 	}
-	if entries[0].Original != "13800138000" || entries[0].Count != 10 || !strings.HasPrefix(entries[0].Placeholder, "{{PHONE_") {
-		t.Fatalf("unexpected deduplicated entry: %+v", entries[0])
+	firstPage, firstTotal := svc.RequestHistory(2, 0, "")
+	secondPage, secondTotal := svc.RequestHistory(2, 2, "")
+	if firstTotal != 5 || secondTotal != 5 || len(firstPage) != 2 || len(secondPage) != 2 || firstPage[0].RequestID == secondPage[0].RequestID {
+		t.Fatalf("unexpected paginated history: first=%d/%d second=%d/%d", len(firstPage), firstTotal, len(secondPage), secondTotal)
+	}
+	if requests[0].RequestID != "hist-req-e" || len(requests[0].Items) != 1 {
+		t.Fatalf("unexpected newest request record: %+v", requests[0])
+	}
+	item := requests[0].Items[0]
+	if item.Original != "13800138000" || !strings.HasPrefix(item.Placeholder, "{{PHONE_") {
+		t.Fatalf("unexpected request record item: %+v", item)
+	}
+
+	rawHistory, err := os.ReadFile(HistoryFilePath(dataDir))
+	if err != nil {
+		t.Fatalf("read history.json failed: %v", err)
+	}
+	if strings.Contains(string(rawHistory), "\n") || strings.Contains(string(rawHistory), `"entries"`) {
+		t.Fatalf("expected compact request-record history.json, got: %s", string(rawHistory))
+	}
+	var doc struct {
+		SchemaVersion int             `json:"schema_version"`
+		Requests      []RequestRecord `json:"requests"`
+		Entries       json.RawMessage `json:"entries"`
+	}
+	if err := json.Unmarshal(rawHistory, &doc); err != nil {
+		t.Fatalf("decode history.json failed: %v", err)
+	}
+	if doc.SchemaVersion != requestHistorySchemaVersion || len(doc.Requests) != 5 || len(doc.Entries) != 0 {
+		t.Fatalf("unexpected history.json document: %+v", doc)
 	}
 
 	for _, name := range []string{ConfigFileName, HistoryFileName, StatsFileName} {
@@ -889,6 +925,7 @@ func TestPersistentStorageAndDeduplicatedHistory(t *testing.T) {
 			t.Fatalf("expected %s to be compact JSON without newlines, got: %s", name, string(raw))
 		}
 	}
+	svc.Close()
 
 	// Simulate plugin restart loading from dataDir.
 	reloadedCfg, _, exists, loadErr := LoadConfigFile(ConfigFilePath(dataDir))
@@ -904,8 +941,11 @@ func TestPersistentStorageAndDeduplicatedHistory(t *testing.T) {
 	if svc2.StatsSnapshot().MaskedValues != 10 {
 		t.Fatalf("expected persisted MaskedValues=10, got %d", svc2.StatsSnapshot().MaskedValues)
 	}
+	if len(svc2.StatsSnapshot().Requests) != 5 {
+		t.Fatalf("expected persisted request records after restart, got %d", len(svc2.StatsSnapshot().Requests))
+	}
 
-	// Restarted service must still restore pre-restart placeholders via seeded vault!
+	// Restarted service must still restore pre-restart placeholders via request-record mappings.
 	respRes, err := svc2.InterceptResponse(context.Background(), ResponseInterceptRequest{
 		Kind:      "execution",
 		RequestID: "after-restart",
@@ -918,34 +958,131 @@ func TestPersistentStorageAndDeduplicatedHistory(t *testing.T) {
 		t.Fatalf("expected restarted service to restore pre-restart placeholder, got: %s", string(respRes.Body))
 	}
 
-	// Clear history removes entries on disk too.
-	if err := svc2.ClearHistory(); err != nil {
-		t.Fatalf("ClearHistory failed: %v", err)
+	if err := svc2.ClearRequests(); err != nil {
+		t.Fatalf("ClearRequests failed: %v", err)
 	}
-	if _, afterClear := svc2.History(100, ""); afterClear != 0 {
-		t.Fatalf("expected 0 history entries after clear, got %d", afterClear)
+	if _, afterClear := svc2.RequestHistory(100, 0, ""); afterClear != 0 {
+		t.Fatalf("expected 0 request records after clear, got %d", afterClear)
+	}
+	if len(svc2.StatsSnapshot().Requests) != 0 {
+		t.Fatalf("expected snapshot requests cleared, got %d", len(svc2.StatsSnapshot().Requests))
 	}
 }
 
-func TestHistorySizeCapPruning(t *testing.T) {
+func TestRequestStorePagination(t *testing.T) {
+	store, err := NewRequestStore("", MaxHistoryFileBytes)
+	if err != nil {
+		t.Fatalf("NewRequestStore failed: %v", err)
+	}
+	for i := range 45 {
+		rec := RequestRecord{
+			Timestamp: time.Now().UTC(), RequestID: fmt.Sprintf("pag-%02d", i),
+			Items: []RequestItem{{Original: "secret-" + fmt.Sprintf("%02d", i), Label: "SECRET"}},
+		}
+		if err := store.Add(rec); err != nil {
+			t.Fatalf("Add failed: %v", err)
+		}
+	}
+	page1, total := store.RequestsPage(20, 0, "")
+	if total != 45 || len(page1) != 20 || page1[0].RequestID != "pag-44" {
+		t.Fatalf("unexpected first page: total=%d len=%d first=%q", total, len(page1), firstRequestID(page1))
+	}
+	page2, _ := store.RequestsPage(20, 20, "")
+	if len(page2) != 20 || page2[0].RequestID != "pag-24" {
+		t.Fatalf("unexpected second page: len=%d first=%q", len(page2), firstRequestID(page2))
+	}
+	page3, _ := store.RequestsPage(20, 40, "")
+	if len(page3) != 5 || page3[0].RequestID != "pag-04" || page3[4].RequestID != "pag-00" {
+		t.Fatalf("unexpected third page: len=%d", len(page3))
+	}
+	filtered, filteredTotal := store.RequestsPage(20, 0, "pag-07")
+	if filteredTotal != 1 || len(filtered) != 1 || filtered[0].RequestID != "pag-07" {
+		t.Fatalf("unexpected filtered page: total=%d len=%d", filteredTotal, len(filtered))
+	}
+}
+
+func firstRequestID(records []RequestRecord) string {
+	if len(records) == 0 {
+		return ""
+	}
+	return records[0].RequestID
+}
+
+func TestLegacyHistoryMigratesToRequestRecords(t *testing.T) {
+	dataDir := t.TempDir()
+	placeholder := "{{" + "EMAIL_" + "jbkiuvbj" + "}}"
+	legacy, err := json.Marshal(map[string]any{
+		"schema_version": 1,
+		"entries": []map[string]any{{
+			"original":    "legacy-secret-value",
+			"placeholder": placeholder,
+			"label":       "EMAIL",
+			"count":       3,
+			"action":      "mask",
+		}},
+	})
+	if err != nil {
+		t.Fatalf("marshal legacy history failed: %v", err)
+	}
+	if err := os.WriteFile(HistoryFilePath(dataDir), legacy, 0o600); err != nil {
+		t.Fatalf("write legacy history failed: %v", err)
+	}
+	svc, err := NewServiceWithDataDir(DefaultConfig(), "", dataDir, nil)
+	if err != nil {
+		t.Fatalf("NewServiceWithDataDir failed: %v", err)
+	}
+	defer svc.Close()
+
+	raw, err := os.ReadFile(HistoryFilePath(dataDir))
+	if err != nil {
+		t.Fatalf("read migrated history failed: %v", err)
+	}
+	var doc struct {
+		SchemaVersion int             `json:"schema_version"`
+		Requests      []RequestRecord `json:"requests"`
+		Entries       json.RawMessage `json:"entries"`
+	}
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		t.Fatalf("decode migrated history failed: %v", err)
+	}
+	if doc.SchemaVersion != requestHistorySchemaVersion || doc.Requests == nil || len(doc.Requests) != 0 || len(doc.Entries) != 0 {
+		t.Fatalf("expected history.json upgraded to empty request-record schema, got: %s", string(raw))
+	}
+	resp, err := svc.InterceptResponse(context.Background(), ResponseInterceptRequest{
+		Kind: "execution", RequestID: "legacy-restore", Body: []byte(`{"content":"` + placeholder + `"}`),
+	})
+	if err != nil {
+		t.Fatalf("InterceptResponse failed: %v", err)
+	}
+	if !strings.Contains(string(resp.Body), "legacy-secret-value") {
+		t.Fatalf("expected legacy mapping to seed vault, got: %s", string(resp.Body))
+	}
+}
+
+func TestRequestStoreSizeCapPruning(t *testing.T) {
 	histPath := filepath.Join(t.TempDir(), HistoryFileName)
 	const maxBytes = 1024
-	store, err := NewHistoryStore(histPath, maxBytes)
+	store, err := NewRequestStore(histPath, maxBytes)
 	if err != nil {
-		t.Fatalf("NewHistoryStore failed: %v", err)
+		t.Fatalf("NewRequestStore failed: %v", err)
 	}
 
 	for i := range 30 {
-		orig := "secret_value_" + strings.Repeat("x", 40) + "_" + string(rune('A'+i))
-		ph := "{{SECRET_" + strings.Repeat("a", 7) + string(rune('a'+(i%26))) + "}}"
-		if err := store.Record([]HistoryRecordInput{{
-			Original:    orig,
-			Placeholder: ph,
-			Label:       "SECRET",
-			Source:      "test",
-			Action:      "mask",
-		}}); err != nil {
-			t.Fatalf("Record %d failed: %v", i, err)
+		rec := RequestRecord{
+			Timestamp: time.Now().UTC(),
+			RequestID: fmt.Sprintf("req-%02d", i),
+			Model:     "gpt-4o",
+			Format:    "openai",
+			Outcome:   "succeeded",
+			Items: []RequestItem{{
+				Original:    "secret_value_" + strings.Repeat("x", 40) + "_" + string(rune('A'+i)),
+				Placeholder: fmt.Sprintf("{{SECRET_%07d}}", i),
+				Label:       "SECRET",
+				Source:      "test",
+			}},
+		}
+		if err := store.Add(rec); err != nil {
+			t.Fatalf("Add %d failed: %v", i, err)
 		}
 	}
 
@@ -956,9 +1093,201 @@ func TestHistorySizeCapPruning(t *testing.T) {
 	if len(raw) > maxBytes {
 		t.Fatalf("expected history.json <= %d bytes, got %d bytes", maxBytes, len(raw))
 	}
-	_, total := store.Entries(100, "")
+	_, total := store.Requests(100, "")
 	if total == 0 || total >= 30 {
-		t.Fatalf("expected partial trimming to keep newest entries under %d bytes, got total=%d", maxBytes, total)
+		t.Fatalf("expected partial trimming to keep newest records under %d bytes, got total=%d", maxBytes, total)
+	}
+}
+
+func TestRequestRecordsCaptureUsageGuardAndTiming(t *testing.T) {
+	const guardDelay = 40 * time.Millisecond
+	guardSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(guardDelay)
+		_ = json.NewEncoder(w).Encode(map[string]any{"spans": []any{}})
+	}))
+	defer guardSrv.Close()
+
+	cfg := DefaultConfig()
+	cfg.AstrLinkGuard.Enabled = true
+	cfg.AstrLinkGuard.ExternalEnabled = true
+	cfg.AstrLinkGuard.Endpoint = guardSrv.URL
+	svc, err := NewService(cfg, "", nil)
+	if err != nil {
+		t.Fatalf("NewService failed: %v", err)
+	}
+	defer svc.Close()
+
+	secret := "alice@corp-mail.com"
+	body := []byte(`{"model":"gpt-4o","messages":[{"role":"user","content":"contact ` + secret + `"}]}`)
+	masked, err := svc.InterceptRequest(context.Background(), RequestInterceptRequest{
+		RequestID: "req-rec-1", TraceID: "trace-rec-1", SourceFormat: "openai", Model: "gpt-4o", Body: body,
+	}, true)
+	if err != nil {
+		t.Fatalf("InterceptRequest failed: %v", err)
+	}
+	if len(masked.Body) == 0 || strings.Contains(string(masked.Body), secret) {
+		t.Fatalf("expected masked request body, got: %s", string(masked.Body))
+	}
+
+	restored, err := svc.InterceptResponse(context.Background(), ResponseInterceptRequest{
+		Kind: "execution", RequestID: "req-rec-1", Body: masked.Body,
+	})
+	if err != nil {
+		t.Fatalf("InterceptResponse failed: %v", err)
+	}
+	if !strings.Contains(string(restored.Body), secret) {
+		t.Fatalf("expected restored response body, got: %s", string(restored.Body))
+	}
+
+	svc.HandleRequestComplete(RequestCompletion{
+		RequestID: "req-rec-1", TraceID: "trace-rec-1", Outcome: "succeeded", StatusCode: http.StatusOK, CompletedAt: time.Now(),
+	})
+	svc.HandleUsage(UsageRecord{
+		RequestID: "exec-uuid-1",
+		TraceID:   "trace-rec-1",
+		Detail:    UsageDetail{InputTokens: 123, OutputTokens: 45, TotalTokens: 168},
+	})
+
+	snap := svc.StatsSnapshot()
+	if len(snap.Requests) != 1 {
+		t.Fatalf("expected 1 request record, got %d", len(snap.Requests))
+	}
+	rec := snap.Requests[0]
+	if rec.InputTokens != 123 || rec.OutputTokens != 45 || rec.TotalTokens != 168 || !rec.UsageReported {
+		t.Fatalf("unexpected token accounting: %+v", rec)
+	}
+	if !rec.GuardCalled || rec.GuardDurationMs <= 0 {
+		t.Fatalf("expected Guard call with measured duration, got %+v", rec)
+	}
+	if rec.TotalMs < rec.GuardDurationMs {
+		t.Fatalf("expected total duration >= Guard duration, got %+v", rec)
+	}
+	if rec.Outcome != "succeeded" || rec.StatusCode != http.StatusOK || rec.Action != "mask" {
+		t.Fatalf("unexpected request status: %+v", rec)
+	}
+	if len(rec.Items) != 1 || rec.Items[0].Original != secret || !strings.HasPrefix(rec.Items[0].Placeholder, "{{EMAIL_") {
+		t.Fatalf("unexpected masked items: %+v", rec.Items)
+	}
+
+	// Streaming request with usage arriving before completion.
+	if _, err := svc.InterceptRequest(context.Background(), RequestInterceptRequest{
+		RequestID: "req-rec-2", TraceID: "trace-rec-2", SourceFormat: "openai", Model: "gpt-4o", Stream: true, Body: body,
+	}, true); err != nil {
+		t.Fatalf("stream InterceptRequest failed: %v", err)
+	}
+	svc.HandleUsage(UsageRecord{RequestID: "exec-uuid-2", TraceID: "trace-rec-2", Detail: UsageDetail{InputTokens: 50, OutputTokens: 7}})
+	svc.HandleRequestComplete(RequestCompletion{
+		RequestID: "req-rec-2", TraceID: "trace-rec-2", Stream: true, Outcome: "succeeded", CompletedAt: time.Now(),
+	})
+	snap = svc.StatsSnapshot()
+	if len(snap.Requests) != 2 {
+		t.Fatalf("expected 2 request records, got %d", len(snap.Requests))
+	}
+	streamRec := snap.Requests[0]
+	if streamRec.RequestID != "req-rec-2" || streamRec.InputTokens != 50 || streamRec.TotalTokens != 57 || !streamRec.Stream {
+		t.Fatalf("unexpected streaming request record: %+v", streamRec)
+	}
+
+	// Requests without detections are not recorded.
+	cleanBody := []byte(`{"model":"gpt-4o","messages":[{"role":"user","content":"hello world"}]}`)
+	if _, err := svc.InterceptRequest(context.Background(), RequestInterceptRequest{
+		RequestID: "req-clean", TraceID: "trace-clean", SourceFormat: "openai", Model: "gpt-4o", Body: cleanBody,
+	}, true); err != nil {
+		t.Fatalf("clean InterceptRequest failed: %v", err)
+	}
+	svc.HandleRequestComplete(RequestCompletion{RequestID: "req-clean", TraceID: "trace-clean", Outcome: "succeeded", CompletedAt: time.Now()})
+	if got := len(svc.StatsSnapshot().Requests); got != 2 {
+		t.Fatalf("expected clean request to be omitted, got %d records", got)
+	}
+
+	if err := svc.ClearRequests(); err != nil {
+		t.Fatalf("ClearRequests failed: %v", err)
+	}
+	if len(svc.StatsSnapshot().Requests) != 0 {
+		t.Fatal("expected ClearRequests to drop persisted request records")
+	}
+}
+
+func TestGuardScansFullMessageFields(t *testing.T) {
+	t.Setenv("CPA_MASKING_GUARD_ASSETS", "")
+	var mu sync.Mutex
+	var received []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Text string `json:"text"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err == nil {
+			mu.Lock()
+			received = append(received, req.Text)
+			mu.Unlock()
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"spans": []any{}})
+	}))
+	defer srv.Close()
+
+	svc, err := NewService(DefaultConfig(), "", nil)
+	if err != nil {
+		t.Fatalf("NewService failed: %v", err)
+	}
+	defer svc.Close()
+	cfg := DefaultConfig()
+	cfg.AstrLinkGuard.Enabled = true
+	cfg.AstrLinkGuard.ExternalEnabled = true
+	cfg.AstrLinkGuard.Endpoint = srv.URL
+	if err := svc.UpdateConfig(cfg); err != nil {
+		t.Fatalf("UpdateConfig failed: %v", err)
+	}
+
+	instructions := strings.Repeat("i", 900)
+	system := strings.Repeat("s", 800)
+	longUser := strings.Repeat("u", 1500)
+	longAssistant := strings.Repeat("a", 1000)
+	body, err := json.Marshal(map[string]any{
+		"model":        "gpt-4o",
+		"instructions": instructions,
+		"system":       system,
+		"messages": []map[string]string{
+			{"role": "user", "content": longUser},
+			{"role": "assistant", "content": longAssistant},
+		},
+	})
+	if err != nil {
+		t.Fatalf("marshal request failed: %v", err)
+	}
+	req := RequestInterceptRequest{
+		RequestID: "guard-messages", TraceID: "trace-guard-messages",
+		SourceFormat: "openai", Model: "gpt-4o", Body: body,
+	}
+	if _, err := svc.InterceptRequest(context.Background(), req, true); err != nil {
+		t.Fatalf("InterceptRequest failed: %v", err)
+	}
+
+	mu.Lock()
+	got := append([]string(nil), received...)
+	mu.Unlock()
+	if len(got) != 2 {
+		t.Fatalf("expected Guard to receive exactly 2 message fields, got %d", len(got))
+	}
+	seen := map[string]bool{}
+	for _, text := range got {
+		seen[text] = true
+	}
+	if !seen[longUser] || !seen[longAssistant] {
+		t.Fatalf("expected full message contents without truncation, got lengths %v", []int{len(got[0]), len(got[1])})
+	}
+	if seen[instructions] || seen[system] {
+		t.Fatal("expected non-message fields to stay out of Guard")
+	}
+
+	// after-auth pass must reuse the already processed request and skip Guard.
+	if _, err := svc.InterceptRequest(context.Background(), req, false); err != nil {
+		t.Fatalf("second InterceptRequest failed: %v", err)
+	}
+	mu.Lock()
+	after := len(received)
+	mu.Unlock()
+	if after != 2 {
+		t.Fatalf("expected Guard to be skipped on after-auth pass, received %d calls", after)
 	}
 }
 
@@ -974,6 +1303,90 @@ func TestUpdateConfigRequiresDownloadedGuard(t *testing.T) {
 	cfg.AstrLinkGuard.Enabled = true
 	if err := svc.UpdateConfig(cfg); err == nil {
 		t.Fatal("expected enabling the built-in guard without downloaded assets to fail")
+	}
+}
+
+func TestGuardExternalSwitchAndDraftHealth(t *testing.T) {
+	healthSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/health" {
+			http.NotFound(w, r)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"status": "ok", "model": "astrlink-guard", "variant": "int8"})
+	}))
+	defer healthSrv.Close()
+	endpoint := healthSrv.URL + "/detect"
+
+	cfg := DefaultConfig()
+	cfg.AstrLinkGuard.ExternalEnabled = true
+	if _, err := ValidateConfig(cfg); err == nil {
+		t.Fatal("expected external_enabled without endpoint to fail validation")
+	}
+
+	svc, err := NewService(DefaultConfig(), "", nil)
+	if err != nil {
+		t.Fatalf("NewService failed: %v", err)
+	}
+	defer svc.Close()
+
+	// Saved endpoint with the external switch off must stay on the built-in path.
+	localCfg := DefaultConfig()
+	localCfg.AstrLinkGuard.Enabled = true
+	localCfg.AstrLinkGuard.Endpoint = endpoint
+	localCfg.AstrLinkGuard.ExternalEnabled = false
+	if err := svc.UpdateConfig(localCfg); err == nil {
+		t.Fatal("expected external_enabled=false to require built-in assets")
+	}
+
+	externalCfg := localCfg
+	externalCfg.AstrLinkGuard.ExternalEnabled = true
+	if err := svc.UpdateConfig(externalCfg); err != nil {
+		t.Fatalf("expected external_enabled=true to enable without built-in assets: %v", err)
+	}
+	if status := svc.GuardStatus(context.Background(), false); status.Mode != "external" || status.Endpoint != endpoint {
+		t.Fatalf("expected external guard mode, got: %+v", status)
+	}
+
+	// Draft endpoint health probe works without saving it to the active config.
+	body, _ := json.Marshal(map[string]string{"endpoint": endpoint})
+	res, err := svc.HandleManagement(context.Background(), http.MethodPost, MgmtBase+"/guard/health", nil, body, "test")
+	if err != nil {
+		t.Fatalf("guard health route failed: %v", err)
+	}
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 from guard health, got %d", res.StatusCode)
+	}
+	var probe GuardStatus
+	if err := json.Unmarshal(res.Body, &probe); err != nil {
+		t.Fatalf("decode guard health failed: %v", err)
+	}
+	if !probe.Reachable || probe.Mode != "external" || probe.Model != "astrlink-guard" {
+		t.Fatalf("expected reachable draft endpoint, got: %+v", probe)
+	}
+
+	invalid := svc.GuardHealth(context.Background(), "ftp://invalid")
+	if invalid.Reachable || invalid.Error == "" {
+		t.Fatalf("expected invalid endpoint probe error, got: %+v", invalid)
+	}
+}
+
+func TestGuardConfigReuseIgnoresBuiltinEndpointChanges(t *testing.T) {
+	base := DefaultConfig().AstrLinkGuard
+	base.Enabled = true
+	changedEndpoint := base
+	changedEndpoint.Endpoint = "http://127.0.0.1:18081/detect"
+	if !guardConfigReusable(base, changedEndpoint) {
+		t.Fatal("built-in mode should reuse the running engine when only the saved external endpoint changes")
+	}
+	externalOn := changedEndpoint
+	externalOn.ExternalEnabled = true
+	if guardConfigReusable(changedEndpoint, externalOn) {
+		t.Fatal("switching to external mode must recreate the guard client")
+	}
+	externalOther := externalOn
+	externalOther.Endpoint = "http://127.0.0.1:18082/detect"
+	if guardConfigReusable(externalOn, externalOther) {
+		t.Fatal("changing the active external endpoint must recreate the guard client")
 	}
 }
 

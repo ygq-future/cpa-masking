@@ -207,10 +207,6 @@ func allDigits(s string) bool {
 	return len(s) > 0
 }
 
-// guardCoveredShortFieldMaxBytes is the maximum field length for skipping
-// Guard when regex rules already cover the entire value.
-const guardCoveredShortFieldMaxBytes = 512
-
 // RedactText scans text, applies rules and optional AstrLink Guard, and returns masked text + detections.
 func (r *Redactor) RedactText(ctx context.Context, text string) (string, []Detection, error) {
 	res := r.redactBatch(ctx, []string{text})[0]
@@ -229,10 +225,21 @@ type redactionResult struct {
 	GuardError string
 }
 
-// redactBatch redacts every text sharing one batched Guard call. Texts whose
-// whole non-space value is already covered by regex rules and fits the short
-// field bound skip Guard.
+type redactionBatchResult struct {
+	Results       []redactionResult
+	GuardCalled   bool
+	GuardDuration time.Duration
+}
+
+// redactBatch redacts every text sharing one batched Guard call.
 func (r *Redactor) redactBatch(ctx context.Context, texts []string) []redactionResult {
+	return r.redactBatchWithMeta(ctx, texts, nil).Results
+}
+
+// redactBatchWithMeta redacts every text sharing one batched Guard call and
+// reports whether Guard ran plus its total inference duration. guardAllowed
+// optionally marks which texts may enter Guard; nil means all texts are eligible.
+func (r *Redactor) redactBatchWithMeta(ctx context.Context, texts []string, guardAllowed []bool) redactionBatchResult {
 	results := make([]redactionResult, len(texts))
 	spansByText := make([][]Span, len(texts))
 	done := make([]bool, len(texts))
@@ -246,14 +253,20 @@ func (r *Redactor) redactBatch(ctx context.Context, texts []string) []redactionR
 		}
 		spans := r.ruleSpans(text)
 		spansByText[i] = spans
-		if r.cfg.AstrLinkGuard.Enabled && r.guard != nil && !rulesFullyCoverShortField(text, spans) {
+		eligible := guardAllowed == nil || i >= len(guardAllowed) || guardAllowed[i]
+		if eligible && r.cfg.AstrLinkGuard.Enabled && r.guard != nil && !rulesFullyCoverField(text, spans) {
 			guardIdx = append(guardIdx, i)
 			guardTexts = append(guardTexts, text)
 		}
 	}
 
+	var guardCalled bool
+	var guardDuration time.Duration
 	if len(guardTexts) > 0 {
+		guardCalled = true
+		guardStart := time.Now()
 		guardSpans, err := r.guard.DetectBatch(ctx, guardTexts)
+		guardDuration = time.Since(guardStart)
 		guardErrMsg := ""
 		if err != nil {
 			guardErrMsg = err.Error()
@@ -272,7 +285,11 @@ func (r *Redactor) redactBatch(ctx context.Context, texts []string) []redactionR
 		}
 		results[i] = r.finalizeRedaction(text, spansByText[i], results[i].GuardError)
 	}
-	return results
+	return redactionBatchResult{
+		Results:       results,
+		GuardCalled:   guardCalled,
+		GuardDuration: guardDuration,
+	}
 }
 
 func (r *Redactor) ruleSpans(text string) []Span {
@@ -360,11 +377,11 @@ func (r *Redactor) ruleSpans(text string) []Span {
 	return spans
 }
 
-// rulesFullyCoverShortField reports whether the field's non-space value is
-// fully covered by regex rule spans. Guard cannot widen masking there, so the
-// inference call is skipped.
-func rulesFullyCoverShortField(text string, spans []Span) bool {
-	if len(text) == 0 || len(text) > guardCoveredShortFieldMaxBytes {
+// rulesFullyCoverField reports whether the field's non-space value is fully
+// covered by regex rule spans. Guard cannot widen masking there, so inference
+// is skipped.
+func rulesFullyCoverField(text string, spans []Span) bool {
+	if len(text) == 0 {
 		return false
 	}
 	trimmed := strings.TrimSpace(text)

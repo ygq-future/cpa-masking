@@ -28,11 +28,17 @@ type CustomRule struct {
 
 // AstrLinkGuardConfig configures in-process or external HTTP entity detection.
 type AstrLinkGuardConfig struct {
-	Enabled    bool     `json:"enabled"`
-	Endpoint   string   `json:"endpoint"`
-	Threshold  float64  `json:"threshold"`
-	FailOpen   bool     `json:"fail_open"`
-	SkipLabels []string `json:"skip_labels"`
+	Enabled         bool     `json:"enabled"`
+	ExternalEnabled bool     `json:"external_enabled"`
+	Endpoint        string   `json:"endpoint"`
+	Threshold       float64  `json:"threshold"`
+	FailOpen        bool     `json:"fail_open"`
+	SkipLabels      []string `json:"skip_labels"`
+}
+
+// UsesExternal reports whether the guard should call the configured external HTTP service.
+func (c AstrLinkGuardConfig) UsesExternal() bool {
+	return c.ExternalEnabled && strings.TrimSpace(c.Endpoint) != ""
 }
 
 // ConfigField describes a plugin configuration field exposed in CPA Metadata.
@@ -103,6 +109,18 @@ func ConfigFields() []ConfigField {
 	return nil
 }
 
+func normalizeGuardEndpoint(raw string) (string, error) {
+	endpoint := strings.TrimSpace(raw)
+	if endpoint == "" {
+		return "", nil
+	}
+	parsed, err := url.Parse(endpoint)
+	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
+		return "", fmt.Errorf("invalid astrlink_guard.endpoint %q: must be an http or https URL", endpoint)
+	}
+	return strings.TrimRight(endpoint, "/"), nil
+}
+
 // ValidateConfig normalizes defaults, forces fail-open guard safety, and compiles custom rules.
 func ValidateConfig(cfg Config) (Config, error) {
 	if cfg.Action == "" {
@@ -119,13 +137,13 @@ func ValidateConfig(cfg Config) (Config, error) {
 	}
 
 	cfg.GitleaksTOML = strings.TrimSpace(cfg.GitleaksTOML)
-	cfg.AstrLinkGuard.Endpoint = strings.TrimSpace(cfg.AstrLinkGuard.Endpoint)
-	if cfg.AstrLinkGuard.Endpoint != "" {
-		parsed, err := url.Parse(cfg.AstrLinkGuard.Endpoint)
-		if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
-			return cfg, fmt.Errorf("invalid astrlink_guard.endpoint %q: must be an http or https URL", cfg.AstrLinkGuard.Endpoint)
-		}
-		cfg.AstrLinkGuard.Endpoint = strings.TrimRight(cfg.AstrLinkGuard.Endpoint, "/")
+	endpoint, err := normalizeGuardEndpoint(cfg.AstrLinkGuard.Endpoint)
+	if err != nil {
+		return cfg, err
+	}
+	cfg.AstrLinkGuard.Endpoint = endpoint
+	if cfg.AstrLinkGuard.ExternalEnabled && endpoint == "" {
+		return cfg, fmt.Errorf("astrlink_guard.external_enabled requires astrlink_guard.endpoint")
 	}
 	if cfg.AstrLinkGuard.Threshold <= 0 || cfg.AstrLinkGuard.Threshold > 1.0 {
 		cfg.AstrLinkGuard.Threshold = 0.8

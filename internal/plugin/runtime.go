@@ -44,6 +44,7 @@ type capabilities struct {
 	RequestLifecyclePlugin    bool `json:"request_lifecycle_plugin"`
 	ResponseInterceptor       bool `json:"response_interceptor"`
 	ResponseStreamInterceptor bool `json:"response_stream_interceptor"`
+	UsagePlugin               bool `json:"usage_plugin"`
 	ManagementAPI             bool `json:"management_api"`
 }
 
@@ -166,6 +167,13 @@ func (r *Runtime) Handle(method string, raw []byte) []byte {
 		if err := json.Unmarshal(raw, &req); err == nil {
 			svc.HandleRequestComplete(req)
 		}
+		return success(struct{}{})
+	case "usage.handle":
+		var req masking.UsageRecord
+		if err := json.Unmarshal(raw, &req); err != nil {
+			return Failure("invalid_request", err.Error(), 400)
+		}
+		svc.HandleUsage(req)
 		return success(struct{}{})
 	case "management.register":
 		var req struct {
@@ -388,6 +396,7 @@ func registrationResult() registration {
 			RequestLifecyclePlugin:    true,
 			ResponseInterceptor:       true,
 			ResponseStreamInterceptor: true,
+			UsagePlugin:               true,
 			ManagementAPI:             true,
 		},
 	}

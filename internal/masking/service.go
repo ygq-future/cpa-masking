@@ -106,6 +106,20 @@ type RequestCompletion struct {
 	Metadata       map[string]any `json:"Metadata"`
 }
 
+// UsageRecord mirrors the subset of CPA pluginapi.UsageRecord needed for request records.
+type UsageRecord struct {
+	RequestID string      `json:"RequestID"`
+	TraceID   string      `json:"TraceID"`
+	Detail    UsageDetail `json:"Detail"`
+}
+
+// UsageDetail carries the token accounting counters reported by CPA.
+type UsageDetail struct {
+	InputTokens  int64 `json:"InputTokens"`
+	OutputTokens int64 `json:"OutputTokens"`
+	TotalTokens  int64 `json:"TotalTokens"`
+}
+
 // PreviewResult summarizes a live dry-run redaction + round-trip restoration.
 type PreviewResult struct {
 	Masked     string      `json:"masked"`
@@ -121,9 +135,10 @@ type streamRestoreState struct {
 }
 
 // Service coordinates request redaction, response/SSE restoration, config persistence,
-// deduplicated history, stats, and AstrLink Guard lifecycle.
+// persisted request records, stats, and AstrLink Guard lifecycle.
 type Service struct {
 	mu          sync.RWMutex
+	requestMu   sync.Mutex
 	cfg         Config
 	pluginDir   string
 	dataDir     string
@@ -132,7 +147,7 @@ type Service struct {
 	ruleSource  string
 	gitleaks    *GitleaksEngine
 	vault       *Vault
-	history     *HistoryStore
+	history     *RequestStore
 	guard       *AstrLinkGuardClient
 	redactor    *Redactor
 	stats       *Stats
@@ -168,7 +183,7 @@ func NewServiceWithDataDir(cfg Config, pluginDir, dataDir string, logFn func(lev
 	}
 
 	vault := NewVault(vaultKey, normalized.VaultMaxEntries)
-	history, histErr := NewHistoryStore(HistoryFilePath(trimmedDataDir), MaxHistoryFileBytes)
+	history, histErr := NewRequestStore(HistoryFilePath(trimmedDataDir), MaxHistoryFileBytes)
 	if histErr != nil && logFn != nil {
 		logFn("warn", fmt.Sprintf("cpa-masking failed to load history: %v", histErr))
 	}
@@ -255,7 +270,7 @@ func (s *Service) ReconfigureWithDataDir(cfg Config, pluginDir, dataDir string) 
 		return err
 	}
 
-	var nextHistory *HistoryStore
+	var nextHistory *RequestStore
 	var nextStats *Stats
 
 	effectiveKey := strings.TrimSpace(normalized.PlaceholderKey)
@@ -274,7 +289,7 @@ func (s *Service) ReconfigureWithDataDir(cfg Config, pluginDir, dataDir string) 
 			effectiveKey = generateVaultKey()
 		}
 		var histErr error
-		nextHistory, histErr = NewHistoryStore(HistoryFilePath(trimmedDataDir), MaxHistoryFileBytes)
+		nextHistory, histErr = NewRequestStore(HistoryFilePath(trimmedDataDir), MaxHistoryFileBytes)
 		if histErr != nil {
 			s.logf("warn", "cpa-masking failed to load history from %s: %v", trimmedDataDir, histErr)
 		}
@@ -312,7 +327,7 @@ func (s *Service) ReconfigureWithDataDir(cfg Config, pluginDir, dataDir string) 
 	}
 
 	reuseGuard := oldGuard != nil && trimmedDataDir == curDataDir &&
-		reflect.DeepEqual(curCfg.AstrLinkGuard, storedCfg.AstrLinkGuard)
+		guardConfigReusable(curCfg.AstrLinkGuard, storedCfg.AstrLinkGuard)
 	guardClient := oldGuard
 	if !reuseGuard {
 		guardClient = NewAstrLinkGuardClientWithDataDir(storedCfg.AstrLinkGuard, trimmedDataDir)
@@ -336,6 +351,22 @@ func (s *Service) ReconfigureWithDataDir(cfg Config, pluginDir, dataDir string) 
 		s.prepareGuard(guardClient)
 	}
 	return nil
+}
+
+// guardConfigReusable reports whether the existing guard client can be reused
+// without reloading the in-process model.
+func guardConfigReusable(prev, next AstrLinkGuardConfig) bool {
+	prevExternal := prev.UsesExternal()
+	nextExternal := next.UsesExternal()
+	if prevExternal != nextExternal {
+		return false
+	}
+	if prevExternal {
+		return reflect.DeepEqual(prev, next)
+	}
+	prev.ExternalEnabled, prev.Endpoint = false, ""
+	next.ExternalEnabled, next.Endpoint = false, ""
+	return reflect.DeepEqual(prev, next)
 }
 
 // prepareGuard loads the in-process model without blocking request handling.
@@ -373,7 +404,7 @@ func (s *Service) UpdateConfig(cfg Config) error {
 	if err != nil {
 		return err
 	}
-	if normalized.AstrLinkGuard.Enabled && normalized.AstrLinkGuard.Endpoint == "" {
+	if normalized.AstrLinkGuard.Enabled && !normalized.AstrLinkGuard.UsesExternal() {
 		ready := guardAssetsReady(s.DataDir())
 		if !ready {
 			s.mu.RLock()
@@ -439,26 +470,37 @@ func (s *Service) StorageSummary() StorageSummary {
 	return ProbeStorage(s.DataDir())
 }
 
-// History returns deduplicated masking history entries matching query.
-func (s *Service) History(limit int, query string) ([]HistoryEntry, int) {
+// RequestHistory returns one page of persisted request records matching query.
+func (s *Service) RequestHistory(limit, offset int, query string) ([]RequestRecord, int) {
 	s.mu.RLock()
 	history := s.history
 	s.mu.RUnlock()
 	if history == nil {
-		return []HistoryEntry{}, 0
+		return []RequestRecord{}, 0
 	}
-	return history.Entries(limit, query)
+	return history.RequestsPage(limit, offset, query)
 }
 
-// ClearHistory deletes all persisted masking history entries.
-func (s *Service) ClearHistory() error {
-	s.mu.RLock()
-	history := s.history
-	s.mu.RUnlock()
-	if history == nil {
-		return nil
+// GuardHealth probes an explicit endpoint when provided, otherwise the active Guard.
+func (s *Service) GuardHealth(ctx context.Context, endpoint string) GuardStatus {
+	normalized, err := normalizeGuardEndpoint(endpoint)
+	if err != nil {
+		return GuardStatus{
+			Enabled:    true,
+			Mode:       "external",
+			Endpoint:   strings.TrimSpace(endpoint),
+			ModelState: "error",
+			Error:      err.Error(),
+		}
 	}
-	return history.Clear()
+	if normalized != "" {
+		cfg := s.Config().AstrLinkGuard
+		cfg.Enabled = true
+		cfg.ExternalEnabled = true
+		cfg.Endpoint = normalized
+		return NewAstrLinkGuardClient(cfg).Probe(ctx)
+	}
+	return s.GuardStatus(ctx, true)
 }
 
 // GuardStatus reports the active guard state.
@@ -505,9 +547,31 @@ func (s *Service) ClearVault() {
 	s.mu.Unlock()
 }
 
-// StatsSnapshot returns runtime masking counters and recent events.
+// StatsSnapshot returns runtime masking counters and persisted request records.
 func (s *Service) StatsSnapshot() StatsSnapshot {
-	return s.stats.Snapshot()
+	snap := s.stats.Snapshot()
+	s.mu.RLock()
+	history := s.history
+	s.mu.RUnlock()
+	if history != nil {
+		snap.Requests, _ = history.Requests(defaultRequestPageSize, "")
+	} else {
+		snap.Requests = []RequestRecord{}
+	}
+	return snap
+}
+
+// ClearRequests deletes persisted request records and rewrites history.json.
+func (s *Service) ClearRequests() error {
+	s.requestMu.Lock()
+	defer s.requestMu.Unlock()
+	s.mu.RLock()
+	history := s.history
+	s.mu.RUnlock()
+	if history == nil {
+		return nil
+	}
+	return history.Clear()
 }
 
 // ResetStats clears runtime statistics and updates stats.json when configured.
@@ -620,7 +684,6 @@ func (s *Service) InterceptRequest(ctx context.Context, req RequestInterceptRequ
 	s.mu.RLock()
 	cfg := s.cfg
 	redactor := s.redactor
-	history := s.history
 	s.mu.RUnlock()
 
 	if len(req.Body) == 0 || s.shouldSkip(cfg, req.Model, req.SourceFormat) {
@@ -635,10 +698,14 @@ func (s *Service) InterceptRequest(ctx context.Context, req RequestInterceptRequ
 	if countTotal {
 		s.stats.RecordInspected()
 	}
+	alreadyTracked := s.stats.HasActiveRequest(req.RequestID)
+	s.stats.BeginRequest(req.RequestID, req.TraceID, req.Model, req.SourceFormat, req.Stream)
 
 	var allDetections []Detection
 	var allItems []RedactedItem
 	var redactedPaths []string
+	var guardCalled bool
+	var guardDuration time.Duration
 	modified := false
 
 	var fields []requestTextField
@@ -650,9 +717,16 @@ func (s *Service) InterceptRequest(ctx context.Context, req RequestInterceptRequ
 		for i := range fields {
 			texts[i] = fields[i].value
 		}
-		results := redactor.redactBatch(ctx, texts)
+		allowGuard := countTotal || !alreadyTracked
+		guardAllowed := make([]bool, len(fields))
 		for i, field := range fields {
-			res := results[i]
+			guardAllowed[i] = allowGuard && isMessageFieldPath(field.path)
+		}
+		batch := redactor.redactBatchWithMeta(ctx, texts, guardAllowed)
+		guardCalled = batch.GuardCalled
+		guardDuration = batch.GuardDuration
+		for i, field := range fields {
+			res := batch.Results[i]
 			if res.Masked != field.value {
 				field.set(res.Masked)
 				modified = true
@@ -665,31 +739,11 @@ func (s *Service) InterceptRequest(ctx context.Context, req RequestInterceptRequ
 		}
 	}
 
+	s.stats.RecordRequestPass(req.RequestID, req.Model, req.SourceFormat, cfg.Action, allDetections, allItems, guardCalled, guardDuration)
 	if len(allDetections) == 0 {
-		s.saveStatsIfDirty()
 		return RequestInterceptResponse{}, nil
 	}
-
-	s.stats.RecordDetections(req.RequestID, req.Model, req.SourceFormat, cfg.Action, allDetections, redactedPaths)
 	s.saveStatsIfDirty()
-
-	if history != nil && len(allItems) > 0 {
-		histInputs := make([]HistoryRecordInput, 0, len(allItems))
-		for _, item := range allItems {
-			histInputs = append(histInputs, HistoryRecordInput{
-				Original:    item.Original,
-				Placeholder: item.Placeholder,
-				Label:       item.Label,
-				Source:      item.Source,
-				Action:      string(cfg.Action),
-				Model:       req.Model,
-				Format:      req.SourceFormat,
-			})
-		}
-		if err := history.Record(histInputs); err != nil {
-			s.logf("warn", "cpa-masking failed to save history: %v", err)
-		}
-	}
 
 	switch cfg.Action {
 	case ActionBlock:
@@ -716,6 +770,12 @@ func (s *Service) InterceptRequest(ctx context.Context, req RequestInterceptRequ
 		s.logf("info", "masking redacted %d value(s) across %d field(s): %s", len(allDetections), len(redactedPaths), strings.Join(redactedPaths, ", "))
 		return RequestInterceptResponse{Body: newBody}, nil
 	}
+}
+
+func isMessageFieldPath(path string) bool {
+	return strings.HasPrefix(path, "messages[") ||
+		strings.HasPrefix(path, "input[") ||
+		strings.HasPrefix(path, "contents[")
 }
 
 func decodeJSONObject(raw []byte) (map[string]any, bool) {
@@ -748,6 +808,9 @@ func buildTerminatedJSONResponse(status int, errType, message string) (RequestIn
 
 // InterceptResponse restores placeholders in non-streaming responses.
 func (s *Service) InterceptResponse(_ context.Context, req ResponseInterceptRequest) (ResponseInterceptResponse, error) {
+	if req.RequestID != "" && req.Kind != "model_list" {
+		defer s.stats.MarkResponseRestored(req.RequestID)
+	}
 	if len(req.Body) == 0 {
 		return ResponseInterceptResponse{}, nil
 	}
@@ -787,7 +850,7 @@ func (s *Service) InterceptStreamChunk(_ context.Context, req StreamChunkInterce
 	return StreamChunkInterceptResponse{Body: out}, nil
 }
 
-// HandleRequestComplete cleans up per-request streaming state.
+// HandleRequestComplete cleans up per-request streaming state and persists its request record.
 func (s *Service) HandleRequestComplete(req RequestCompletion) {
 	if req.RequestID == "" {
 		return
@@ -795,6 +858,40 @@ func (s *Service) HandleRequestComplete(req RequestCompletion) {
 	s.mu.Lock()
 	delete(s.streamState, req.RequestID)
 	s.mu.Unlock()
+
+	s.requestMu.Lock()
+	defer s.requestMu.Unlock()
+	rec, ok := s.stats.CompleteRequest(req)
+	if !ok {
+		return
+	}
+	s.mu.RLock()
+	history := s.history
+	s.mu.RUnlock()
+	if history == nil {
+		return
+	}
+	if err := history.Add(rec); err != nil {
+		s.logf("warn", "cpa-masking failed to save request record: %v", err)
+	}
+}
+
+// HandleUsage attaches CPA token accounting counters to the matching request record.
+func (s *Service) HandleUsage(usage UsageRecord) {
+	s.requestMu.Lock()
+	defer s.requestMu.Unlock()
+	if s.stats.RecordUsage(usage) {
+		return
+	}
+	s.mu.RLock()
+	history := s.history
+	s.mu.RUnlock()
+	if history == nil {
+		return
+	}
+	if _, err := history.UpdateUsage(usage); err != nil {
+		s.logf("warn", "cpa-masking failed to update request usage: %v", err)
+	}
 }
 
 func (s *Service) getStreamState(requestID string) *streamRestoreState {

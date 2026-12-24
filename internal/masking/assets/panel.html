@@ -783,11 +783,46 @@
     .orig-masked-dots {
       font-family: var(--font-mono); font-size: 12px; color: var(--text-tertiary); letter-spacing: 0.08em;
     }
+    .request-items {
+      display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; min-width: 220px; max-width: 500px;
+    }
+    .request-items-expanded {
+      max-height: 132px; overflow-y: auto; padding-right: 4px;
+    }
+    .request-item-line {
+      display: inline-flex; align-items: center; gap: 5px; white-space: nowrap; max-width: 100%;
+    }
+    .request-item-line .copy-chip { max-width: 190px; }
+    .item-source {
+      font-family: var(--font-mono); font-size: 10.5px; color: var(--text-tertiary);
+    }
+    .request-meta-line {
+      display: flex; align-items: center; gap: 6px; flex-wrap: nowrap;
+    }
+    .request-count-line {
+      display: flex; align-items: center; gap: 6px; margin-bottom: 4px;
+    }
+    .request-expand-btn {
+      border: 1px solid var(--border-color); background: var(--bg-secondary); color: var(--text-secondary);
+      border-radius: 9999px; padding: 1px 8px; font-family: var(--font-mono); font-size: 11px; line-height: 18px;
+      cursor: pointer; transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease;
+    }
+    .request-expand-btn:hover { background: var(--bg-hover); border-color: var(--border-hover); color: var(--text-primary); }
+    .request-load-more {
+      padding: 10px 14px 12px; text-align: center; color: var(--text-tertiary);
+      font-family: var(--font-mono); font-size: 11.5px;
+    }
+    .request-load-more.is-loading { color: var(--text-secondary); }
+    .request-id, .request-model {
+      max-width: 220px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+    }
+    .token-line, .nowrap { white-space: nowrap; }
+    .token-total { color: var(--text-primary); font-weight: 680; }
 
     /* Status Badges & Banners */
     .badge {
       display: inline-flex; align-items: center; gap: 5px; padding: 2px 9px;
-      border-radius: 9999px; font-family: var(--font-mono); font-size: 11px; font-weight: 600;
+      border-radius: 9999px; font-family: var(--font-mono); font-size: 11px; font-weight: 600; white-space: nowrap;
       border: 1px solid var(--border-color); background: var(--bg-secondary); color: var(--text-secondary);
     }
     .badge-ok { background: var(--success-badge-bg); color: var(--success-badge-text); border-color: var(--success-badge-border); }
@@ -811,12 +846,15 @@
     table.usage-table th {
       text-align: left; padding: 10px 14px; font-size: 11px; font-weight: 650;
       text-transform: uppercase; letter-spacing: 0.05em; color: var(--text-tertiary);
-      border-bottom: 1px solid var(--border-color); background: var(--inset-surface);
-      white-space: nowrap; position: sticky; top: 0; z-index: 2;
+      border-bottom: 1px solid var(--border-color); background: var(--bg-secondary);
+      white-space: nowrap; position: sticky; top: 0; z-index: 3;
     }
     table.usage-table td {
-      padding: 10px 14px; border-bottom: 1px solid color-mix(in srgb, var(--border-color) 65%, transparent);
+      padding: 9px 14px; border-bottom: 1px solid color-mix(in srgb, var(--border-color) 65%, transparent);
       color: var(--text-primary); vertical-align: middle;
+    }
+    table.usage-table tbody tr:hover {
+      background: color-mix(in srgb, var(--bg-hover) 45%, transparent);
     }
     table.usage-table tr:last-child td { border-bottom: 0; }
     .mono { font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
@@ -825,7 +863,7 @@
     }
     .usage-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 
-    /* Overview fit-to-viewport layout: the recent-record list owns the page
+    /* Overview fit-to-viewport layout: the request-record list owns the page
        height and scrolls internally while the preview card stays collapsed. */
     body.overview-fit { overflow-y: hidden; }
     body.overview-fit .page-shell {
@@ -1091,17 +1129,17 @@
           <div class="usage-section-header">
             <h3 class="usage-section-title">
               <span class="section-eyebrow-mark" aria-hidden="true">▍</span>
-              <span>最近拦截与脱敏记录</span>
-              <span id="recentCountBadge" class="tab-count">0</span>
+              <span>请求记录</span>
+              <span id="requestCountBadge" class="tab-count">0</span>
             </h3>
             <div class="history-toolbar">
-              <input type="text" id="historySearchInput" class="cp-input history-search" placeholder="搜索原文 / 占位符 / 类型" oninput="onHistorySearchInput()">
-              <button type="button" id="btnToggleHistoryOrig" class="btn btn-secondary btn-xs" onclick="toggleHistoryOriginals()">隐藏原文</button>
-              <button type="button" class="btn btn-danger-ghost btn-xs" onclick="clearHistory()">清空历史</button>
+              <input type="text" id="requestSearchInput" class="cp-input history-search" placeholder="搜索请求 / 模型 / 原文 / 占位符" oninput="onRequestSearchInput()">
+              <button type="button" id="btnToggleRequestOrig" class="btn btn-secondary btn-xs" onclick="toggleRequestOriginals()">隐藏原文</button>
+              <button type="button" class="btn btn-danger-ghost btn-xs" onclick="clearRequests()">清空记录</button>
             </div>
           </div>
-          <div id="recentEventsWrap" class="usage-table-wrap">
-            <div class="empty-state">暂无脱敏记录，发起 AI 请求后将自动按「原文 + 占位符」去重统计次数。</div>
+          <div id="requestRecordsWrap" class="usage-table-wrap">
+            <div class="empty-state">暂无请求记录，发起 AI 请求后将按请求展示 Token、脱敏项、Guard 耗时与总耗时。</div>
           </div>
         </div>
 
@@ -1334,8 +1372,9 @@
 
             <div class="guard-engine-box">
               <div class="guard-engine-row">
-                <span id="guardEngineSummary" class="guard-engine-meta">Go INT8 · QuantumNous/astrlink-guard</span>
+                <span id="guardEngineSummary" class="guard-engine-meta">ONNX Runtime / Go INT8 · QuantumNous/astrlink-guard</span>
               </div>
+              <div class="field-hint">提示：开启内置 AstrLink Guard 后，CPA 容器内存约上涨 100MB（模型 + ONNX Runtime）。</div>
               <div id="guardErrorBanner" class="modal-error" hidden></div>
             </div>
 
@@ -1355,11 +1394,24 @@
 
               <div class="field-row split-control">
                 <div class="field-copy">
-                  <label class="field-title" for="cfgGuardEndpoint">外部模型请求地址（可选）</label>
-                  <span class="field-hint field-hint-mono">留空使用本地 Go INT8 模型；填写后将请求外部 HTTP 服务（如 http://127.0.0.1:8765/detect）</span>
+                  <label class="field-title" for="cfgGuardExternal">使用外部 AstrLink Guard 服务</label>
+                  <span class="field-hint">开启后使用下方外部地址；关闭时使用内置模型，已保存的外部地址仍会保留</span>
                 </div>
                 <div class="field-control">
-                  <input type="text" id="cfgGuardEndpoint" class="cp-input cp-input-full" placeholder="例如 http://127.0.0.1:8765/detect（留空使用本地模型）" oninput="onGuardEndpointInput()">
+                  <label class="toggle-switch">
+                    <input type="checkbox" id="cfgGuardExternal" onchange="onGuardExternalChange()">
+                    <span class="toggle-slider"></span>
+                  </label>
+                </div>
+              </div>
+
+              <div class="field-row split-control">
+                <div class="field-copy">
+                  <label class="field-title" for="cfgGuardEndpoint">外部模型请求地址（可选）</label>
+                  <span class="field-hint field-hint-mono">可随时填写并保存外部地址；是否启用由上方开关决定；填写合法 URL 后即可点击右上角“测试连接”</span>
+                </div>
+                <div class="field-control">
+                  <input type="text" id="cfgGuardEndpoint" class="cp-input cp-input-full" placeholder="例如 http://127.0.0.1:8765/detect（保存后由开关决定是否启用）" oninput="onGuardEndpointInput()">
                 </div>
               </div>
 
@@ -1382,7 +1434,6 @@
         <div class="usage-toolbar">
           <button type="button" class="btn btn-primary btn-sm" onclick="loadDashboard(true)">刷新统计</button>
           <button type="button" class="btn btn-danger-ghost btn-sm" onclick="resetStats()">重置运行统计</button>
-          <button type="button" class="btn btn-danger-ghost btn-sm" onclick="clearHistory()">清空脱敏历史</button>
           <button type="button" class="btn btn-secondary btn-sm" onclick="clearVault()">清空内存映射池</button>
         </div>
 
@@ -1511,12 +1562,18 @@
     let dashboardData = null;
     let savedConfigSnapshot = null;
     let draftConfig = null;
-    let showHistoryOriginals = true;
-    let historyEntries = [];
-    let historyTotal = 0;
-    let historySearchTimer = null;
+    let showRequestOriginals = true;
+    let requestRecords = [];
+    let requestViewRecords = [];
+    let requestTotal = 0;
+    let requestHasMore = false;
+    let requestLoadingMore = false;
+    let requestFetchSeq = 0;
+    const REQUEST_PAGE_SIZE = 20;
+    let expandedRequestKeys = new Set();
+    let requestSearchTimer = null;
     let overviewRefreshTimer = null;
-    let historyRenderKey = "";
+    let requestRenderKey = "";
     const pendingChipCommitters = {};
 
     function el(id) { return document.getElementById(id); }
@@ -1878,7 +1935,7 @@
       });
       applyOverviewLayout();
       updateFloatingBarsVisibility();
-      if (tabId === "overview") refreshRecentRecords().catch(() => {});
+      if (tabId === "overview") refreshRequestRecords(true).catch(() => {});
     }
 
     function onPreviewToggleKey(event) {
@@ -1913,18 +1970,18 @@
       overviewRefreshTimer = setInterval(() => {
         if (document.hidden || currentTabId !== "overview") return;
         const active = document.activeElement;
-        if (active && active.id === "historySearchInput") return;
-        refreshRecentRecords().catch(() => {});
+        if (active && active.id === "requestSearchInput") return;
+        refreshRequestRecords(false).catch(() => {});
       }, 5000);
     }
 
-    async function refreshRecentRecords() {
-      const q = el("historySearchInput") ? el("historySearchInput").value.trim() : "";
-      const params = new URLSearchParams();
-      params.set("limit", "100");
-      if (q) params.set("q", q);
-      const data = await apiFetch(MGMT_BASE + "/dashboard?" + params.toString());
+    async function refreshRequestRecords(mergeHead) {
+      const data = await apiFetch(MGMT_BASE + "/dashboard");
       renderDashboard(data, true);
+      const wrap = el("requestRecordsWrap");
+      if (mergeHead || !wrap || wrap.scrollTop <= 8) {
+        await mergeRequestTableHead();
+      }
     }
 
     // ---- Chip Tag Editor Component ----
@@ -2274,6 +2331,7 @@
         gitleaks_toml: String(c.gitleaks_toml || "").trim(),
         astrlink_guard: {
           enabled: Boolean(g.enabled),
+          external_enabled: Boolean(g.external_enabled),
           endpoint: String(g.endpoint || "").trim(),
           threshold: thr,
           fail_open: true,
@@ -2308,6 +2366,7 @@
       el("cfgGitleaksToml").value = normalized.gitleaks_toml;
       el("cfgVaultMaxEntries").value = String(normalized.vault_max_entries);
       el("cfgGuardEnabled").checked = normalized.astrlink_guard.enabled;
+      el("cfgGuardExternal").checked = normalized.astrlink_guard.external_enabled;
       el("cfgGuardEndpoint").value = normalized.astrlink_guard.endpoint;
       syncGuardEndpointControls();
 
@@ -2333,6 +2392,7 @@
       base.vault_max_entries = Math.max(100, parseInt(el("cfgVaultMaxEntries").value || "10000", 10) || 10000);
       base.astrlink_guard = {
         enabled: el("cfgGuardEnabled").checked,
+        external_enabled: el("cfgGuardExternal") ? el("cfgGuardExternal").checked : Boolean(prevGuard.external_enabled),
         endpoint: el("cfgGuardEndpoint") ? el("cfgGuardEndpoint").value.trim() : String(prevGuard.endpoint || "").trim(),
         threshold: typeof prevGuard.threshold === "number" ? prevGuard.threshold : 0.8,
         fail_open: true,
@@ -2341,27 +2401,48 @@
       return normalizeConfig(base);
     }
 
+    function isValidHttpUrl(value) {
+      try {
+        const u = new URL(String(value || "").trim());
+        return (u.protocol === "http:" || u.protocol === "https:") && Boolean(u.host);
+      } catch (_) {
+        return false;
+      }
+    }
+
     function syncGuardEndpointControls() {
       const endpointEl = el("cfgGuardEndpoint");
       if (!endpointEl) return;
-      const endpoint = endpointEl.value.trim();
+      const endpointValid = isValidHttpUrl(endpointEl.value.trim());
+      const externalToggle = el("cfgGuardExternal");
+      const useExternal = Boolean(externalToggle && externalToggle.checked && endpointValid);
       const enableToggle = el("cfgGuardEnabled");
       const enableHint = el("guardEnableHint");
       const downloadBtn = el("btnGuardDownload");
       const healthBtn = el("btnGuardHealth");
-      const savedEndpoint = (savedConfigSnapshot && savedConfigSnapshot.astrlink_guard && savedConfigSnapshot.astrlink_guard.endpoint) || "";
 
-      if (endpoint) {
-        if (enableToggle) enableToggle.disabled = false;
-        if (enableHint) enableHint.textContent = "已配置外部地址，启用后将请求外部 HTTP 服务；不可用时自动放行";
-        if (downloadBtn) downloadBtn.hidden = true;
-        if (healthBtn) healthBtn.hidden = !savedEndpoint || savedEndpoint !== endpoint;
-      } else {
-        if (healthBtn) healthBtn.hidden = true;
-        if (dashboardData && dashboardData.guard) {
-          renderGuardPanel(dashboardData.guard);
-        }
+      if (healthBtn) {
+        healthBtn.hidden = !endpointValid;
+        healthBtn.disabled = !endpointValid;
       }
+      if (enableHint) {
+        enableHint.textContent = useExternal
+          ? "已开启外部服务，启用后将请求外部 HTTP 服务；不可用时自动放行"
+          : "启用时加载内置模型；模型不可用时自动放行";
+      }
+      if (useExternal) {
+        if (enableToggle) enableToggle.disabled = false;
+        if (downloadBtn) downloadBtn.hidden = true;
+      } else if (downloadBtn && dashboardData && dashboardData.guard) {
+        const state = dashboardData.guard.model_state || "absent";
+        downloadBtn.hidden = state === "ready";
+      }
+    }
+
+    function onGuardExternalChange() {
+      syncGuardEndpointControls();
+      if (dashboardData && dashboardData.guard) renderGuardPanel(dashboardData.guard);
+      onConfigFormInput();
     }
 
     function onGuardEndpointInput() {
@@ -2411,7 +2492,9 @@
     async function saveConfig() {
       flushPendingChipInputs();
       const payload = readConfigFormState();
-      if (payload.astrlink_guard.enabled && !payload.astrlink_guard.endpoint) {
+      const guardCfg = payload.astrlink_guard;
+      const usesExternal = Boolean(guardCfg.external_enabled && isValidHttpUrl(guardCfg.endpoint));
+      if (guardCfg.enabled && !usesExternal) {
         const state = (dashboardData && dashboardData.guard && dashboardData.guard.model_state) || "absent";
         if (state !== "downloaded" && state !== "ready") {
           showToast("请先下载并校验模型，再启用本地实体识别", "error");
@@ -2433,8 +2516,12 @@
         });
         applyConfigToForm(res.config || payload);
         await loadDashboard(true);
-        if (payload.astrlink_guard.enabled && !payload.astrlink_guard.endpoint) await pollGuardReady();
-        showToast("配置已保存并立即生效", "success");
+        if (guardCfg.enabled && !usesExternal) await pollGuardReady();
+        if (guardCfg.endpoint && !guardCfg.external_enabled) {
+          showToast("配置已保存；外部地址已保留但未启用，当前使用内置模型", "success");
+        } else {
+          showToast("配置已保存并立即生效", "success");
+        }
       } catch (err) {
         if (err.status !== 401) showToast("保存失败：" + err.message, "error");
         onConfigFormInput();
@@ -2501,21 +2588,26 @@
       const enableHint = el("guardEnableHint");
       const endpointEl = el("cfgGuardEndpoint");
       const draftEndpoint = endpointEl ? endpointEl.value.trim() : "";
+      const draftEndpointValid = isValidHttpUrl(draftEndpoint);
+      const externalToggle = el("cfgGuardExternal");
+      const draftExternal = Boolean(externalToggle && externalToggle.checked);
+      const useExternalDraft = draftExternal && draftEndpointValid;
 
       if (downloadBtn) {
-        downloadBtn.hidden = isExternal || Boolean(draftEndpoint) || state === "ready";
+        downloadBtn.hidden = isExternal || useExternalDraft || state === "ready";
         downloadBtn.disabled = state === "downloading" || state === "loading";
         downloadBtn.textContent = state === "incomplete" || state === "error" ? "重新下载" : "下载模型";
       }
       if (healthBtn) {
-        healthBtn.hidden = !isExternal || (endpointEl && draftEndpoint !== (g.endpoint || ""));
+        healthBtn.hidden = !draftEndpointValid;
+        healthBtn.disabled = !draftEndpointValid;
       }
       if (enableToggle) {
-        enableToggle.disabled = !canEnable && !enabled && !draftEndpoint;
+        enableToggle.disabled = !canEnable && !enabled && !useExternalDraft;
       }
       if (enableHint) {
-        if (draftEndpoint || isExternal) {
-          enableHint.textContent = "已配置外部地址，启用后将请求外部 HTTP 服务；不可用时自动放行";
+        if (useExternalDraft || (isExternal && !draftEndpointValid)) {
+          enableHint.textContent = "已开启外部服务，启用后将请求外部 HTTP 服务；不可用时自动放行";
         } else {
           enableHint.textContent = !canEnable && !enabled
             ? "先下载并校验模型，再启用"
@@ -2567,7 +2659,7 @@
         }
       } else if (state === "ready") {
         if (valStatus) valStatus.textContent = "已启用";
-        if (valDesc) valDesc.textContent = "Go INT8 · 阈值 " + (cfg.astrlink_guard && cfg.astrlink_guard.threshold || 0.8);
+        if (valDesc) valDesc.textContent = (g.engine === "ort" ? "ONNX Runtime INT8" : "Go INT8") + " · 阈值 " + (cfg.astrlink_guard && cfg.astrlink_guard.threshold || 0.8);
         if (gAccent) gAccent.style.setProperty("--cell-accent", "var(--viz-success)");
         if (gConnBadge) { gConnBadge.className = "badge badge-ok"; gConnBadge.textContent = "就绪"; }
       } else if (state === "downloading" || state === "loading") {
@@ -2590,7 +2682,7 @@
           const modelInfo = g.model ? " · " + g.model + (g.variant ? " (" + g.variant + ")" : "") : "";
           const latencyInfo = g.latency_ms ? " · " + g.latency_ms + "ms" : "";
           summaryEl.textContent = "外部 HTTP · " + endpoint + modelInfo + latencyInfo + " · 阈值 " + (cfg.astrlink_guard && cfg.astrlink_guard.threshold || 0.8);
-        } else if (state === "ready") summaryEl.textContent = "Go INT8 · QuantumNous/astrlink-guard · 阈值 " + (cfg.astrlink_guard && cfg.astrlink_guard.threshold || 0.8);
+        } else if (state === "ready") summaryEl.textContent = (g.engine === "ort" ? "ONNX Runtime INT8" : "Go INT8") + " · QuantumNous/astrlink-guard · 阈值 " + (cfg.astrlink_guard && cfg.astrlink_guard.threshold || 0.8);
         else if (state === "downloaded") summaryEl.textContent = "模型已下载 · 启用后加载";
         else if (state === "downloading") summaryEl.textContent = (g.stage || "下载模型") + " · " + Number(g.progress || 0) + "%";
         else if (state === "loading") summaryEl.textContent = "加载模型…";
@@ -2631,10 +2723,19 @@
 
     async function checkGuardHealth() {
       const btn = el("btnGuardHealth");
+      const endpointEl = el("cfgGuardEndpoint");
+      const endpoint = endpointEl ? endpointEl.value.trim() : "";
+      if (!isValidHttpUrl(endpoint)) {
+        showToast("请先填写合法的 http/https 外部地址", "error");
+        return;
+      }
       if (btn) btn.disabled = true;
       try {
-        const status = await apiFetch(MGMT_BASE + "/guard/health", { method: "POST" });
-        renderGuardPanel(status);
+        const status = await apiFetch(MGMT_BASE + "/guard/health", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ endpoint })
+        });
         if (status.reachable) {
           showToast("外部 AstrLink Guard 连接正常" + (status.latency_ms ? " (" + status.latency_ms + "ms)" : ""), "success");
         } else {
@@ -2765,51 +2866,142 @@
       if (!silent && !isConfigDirty()) applyConfigToForm(cfg);
       renderGuardPanel(guard);
 
-      historyEntries = Array.isArray(data.history) ? data.history : [];
-      historyTotal = typeof data.history_total === "number" ? data.history_total : historyEntries.length;
-      renderHistoryTable(historyEntries, historyTotal);
       renderBreakdownTable("labelStatsWrap", "labelStatsCount", stats.by_label || {}, "敏感类型");
       renderBreakdownTable("sourceStatsWrap", "sourceStatsCount", stats.by_source || {}, "检测来源");
       renderStorageSummary(data.storage || {});
     }
 
-    function renderHistoryTable(entries, totalCount) {
-      const wrap = el("recentEventsWrap");
+    function requestRecordKey(rec) {
+      return rec.request_id || ((rec.trace_id || "") + "@" + (rec.timestamp || ""));
+    }
+
+    function mergeRequestRecords(newer, older) {
+      const seen = new Set();
+      const out = [];
+      for (const rec of [...newer, ...older]) {
+        const key = requestRecordKey(rec);
+        if (!key || seen.has(key)) continue;
+        seen.add(key);
+        out.push(rec);
+      }
+      return out;
+    }
+
+    function formatTokenCount(n) {
+      const v = Number(n || 0);
+      return v > 0 ? v.toLocaleString() : "0";
+    }
+
+    function formatItemSource(source) {
+      const s = String(source || "");
+      if (!s) return "rule";
+      if (s === "astrlink_guard") return "guard";
+      if (s.startsWith("rule:")) return s;
+      return s;
+    }
+
+    function renderRequestTable() {
+      const wrap = el("requestRecordsWrap");
       if (!wrap) return;
-      const list = Array.isArray(entries) ? entries : [];
-      el("recentCountBadge").textContent = String(totalCount != null ? totalCount : list.length);
-      const renderKey = JSON.stringify([list, totalCount, showHistoryOriginals]);
-      if (renderKey === historyRenderKey) return;
-      historyRenderKey = renderKey;
+      const q = el("requestSearchInput") ? el("requestSearchInput").value.trim() : "";
+      el("requestCountBadge").textContent = String(requestTotal || requestRecords.length);
+      const list = requestRecords;
+      requestViewRecords = list;
+      const renderKey = JSON.stringify([list, showRequestOriginals, Array.from(expandedRequestKeys), requestTotal, requestHasMore, requestLoadingMore, q]);
+      if (renderKey === requestRenderKey) return;
+      requestRenderKey = renderKey;
       const prevScrollTop = wrap.scrollTop;
       if (!list.length) {
-        wrap.innerHTML = '<div class="empty-state">暂无脱敏记录，发起 AI 请求后将自动按「原文 + 占位符」去重统计次数。</div>';
+        const emptyText = q
+          ? "没有匹配的请求记录。"
+          : "暂无脱敏请求记录，发起包含敏感信息的 AI 请求后将按请求展示 Token、脱敏项、Guard 耗时与总耗时。";
+        wrap.innerHTML = '<div class="empty-state">' + emptyText + '</div>';
         return;
       }
-      let html = '<table class="usage-table"><thead><tr><th>原文</th><th>脱敏占位符</th><th>类型 / 来源</th><th>策略</th><th>次数</th><th>最近命中</th></tr></thead><tbody>';
-      list.forEach((ev, idx) => {
-        const dt = ev.last_seen ? new Date(ev.last_seen).toLocaleString() : "--";
-        const origHtml = showHistoryOriginals
-          ? '<code class="copy-chip orig-secret-cell" title="点击复制原文" onclick="copyHistoryField(' + idx + ', \'orig\')">' + escHtml(ev.original || "") + '</code>'
-          : '<span class="orig-masked-dots" title="点击上方「显示原文」查看">••••••••</span>';
-        const phHtml = ev.placeholder
-          ? '<span class="ph-token copy-chip" title="点击复制占位符" onclick="copyHistoryField(' + idx + ', \'ph\')">' + escHtml(ev.placeholder) + '</span>'
-          : '<span class="meta-muted">-</span>';
-        const srcHtml = ev.source ? '<div class="field-hint field-hint-mono">' + escHtml(ev.source) + '</div>' : '';
-        const actCls = ev.action === "block" ? "badge badge-err" : ev.action === "warn" ? "badge badge-warn" : "badge";
-        const metaLine = (ev.model ? escHtml(ev.model) + " · " : "") + escHtml(dt);
-        html += '<tr>' +
-          '<td>' + origHtml + '</td>' +
-          '<td>' + phHtml + '</td>' +
-          '<td><span class="badge">' + escHtml(ev.label || "SECRET") + '</span>' + srcHtml + '</td>' +
-          '<td><span class="' + actCls + '">' + escHtml(ev.action || "mask") + '</span></td>' +
-          '<td><span class="badge badge-ok">×' + escHtml(ev.count || 1) + '</span></td>' +
-          '<td class="mono">' + metaLine + '</td>' +
+      let html = '<table class="usage-table"><thead><tr>' +
+        '<th>时间 / 模型</th><th>Tokens</th><th>Guard</th><th>总耗时</th><th>脱敏原文 → 占位符</th><th>状态</th>' +
+        '</tr></thead><tbody>';
+      list.forEach((rec, idx) => {
+        const dt = rec.timestamp ? new Date(rec.timestamp).toLocaleString() : "--";
+        const metaParts = [];
+        if (rec.model) metaParts.push(escHtml(rec.model));
+        if (rec.format) metaParts.push(escHtml(rec.format));
+        if (rec.stream) metaParts.push("stream");
+        const metaText = metaParts.join(" · ");
+        const metaLine = metaText ? '<div class="field-hint request-model" title="' + escHtml(metaText) + '">' + metaText + '</div>' : "";
+        const idLine = rec.request_id ? '<div class="field-hint field-hint-mono request-id" title="' + escHtml(rec.request_id) + '">' + escHtml(rec.request_id) + '</div>' : "";
+
+        let tokensHtml = '<span class="meta-muted">-</span>';
+        if (rec.usage_reported) {
+          const total = rec.total_tokens || ((rec.input_tokens || 0) + (rec.output_tokens || 0));
+          tokensHtml = '<div class="mono token-line token-total">' + escHtml(formatTokenCount(total)) + ' total</div>' +
+            '<div class="field-hint mono token-line">' + escHtml(formatTokenCount(rec.input_tokens)) + ' in</div>' +
+            '<div class="field-hint mono token-line">' + escHtml(formatTokenCount(rec.output_tokens)) + ' out</div>';
+        }
+
+        const guardHtml = rec.guard_called
+          ? '<span class="badge badge-ok">' + escHtml(rec.guard_duration_ms || 0) + ' ms</span>'
+          : '<span class="badge">未调用</span>';
+
+        const totalHtml = '<span class="mono nowrap">' + escHtml(rec.total_ms || 0) + ' ms</span>';
+
+        const items = Array.isArray(rec.items) ? rec.items : [];
+        const recKey = rec.request_id || ("idx-" + idx);
+        const expanded = expandedRequestKeys.has(recKey);
+        const visibleItems = expanded ? items : items.slice(0, 2);
+        const itemChips = visibleItems.map((it, itemIdx) => {
+          const origHtml = showRequestOriginals
+            ? '<code class="copy-chip orig-secret-cell" title="点击复制原文" onclick="copyRequestField(' + idx + ', ' + itemIdx + ', \'orig\')">' + escHtml(it.original || "") + '</code>'
+            : '<span class="orig-masked-dots" title="点击上方「显示原文」查看">••••••••</span>';
+          const phHtml = it.placeholder
+            ? '<span class="ph-token copy-chip" title="点击复制占位符" onclick="copyRequestField(' + idx + ', ' + itemIdx + ', \'ph\')">' + escHtml(it.placeholder) + '</span>'
+            : '<span class="meta-muted">-</span>';
+          const sourceText = formatItemSource(it.source);
+          const labelTitle = it.source ? ' title="' + escHtml(it.source) + '"' : "";
+          const labelHtml = '<span class="badge"' + labelTitle + '>' + escHtml(it.label || "SECRET") + '</span>';
+          const sourceHtml = '<span class="item-source" title="检测来源">' + escHtml(sourceText) + '</span>';
+          return '<span class="request-item-line">' + labelHtml + sourceHtml + origHtml +
+            '<span class="meta-muted">→</span>' + phHtml + '</span>';
+        }).join("");
+        const expandBtn = items.length > 2
+          ? '<button type="button" class="request-expand-btn" onclick="toggleRequestItems(' + idx + ')">' + (expanded ? "收起" : "+" + (items.length - 2)) + '</button>'
+          : "";
+        const itemsHtml = '<div class="request-count-line"><span class="badge badge-ok">脱敏 ' + items.length + ' 项</span>' + expandBtn + '</div>' +
+          '<div class="request-items' + (expanded ? ' request-items-expanded' : '') + '">' + itemChips + '</div>';
+
+        const outcomeMap = {
+          succeeded: { text: "成功", cls: "badge-ok" },
+          failed: { text: "失败", cls: "badge-err" },
+          rejected: { text: "已拦截", cls: "badge-err" },
+          canceled: { text: "已取消", cls: "badge-warn" }
+        };
+        const outcome = outcomeMap[rec.outcome] || { text: rec.outcome || "完成", cls: "" };
+        const actionText = rec.action && rec.action !== "mask" ? '<span class="badge">' + escHtml(rec.action) + '</span>' : "";
+        const showStatusCode = rec.status_code && rec.outcome !== "succeeded";
+        const statusCode = showStatusCode ? '<span class="field-hint field-hint-mono">HTTP ' + escHtml(rec.status_code) + '</span>' : "";
+        const statusHtml = '<div class="request-meta-line">' + actionText +
+          '<span class="badge ' + outcome.cls + '">' + escHtml(outcome.text) + '</span>' + statusCode + '</div>';
+
+        html += '<tr title="请求 ' + escHtml(rec.request_id || "") + '">' +
+          '<td><div class="mono">' + escHtml(dt) + '</div>' + metaLine + idLine + '</td>' +
+          '<td>' + tokensHtml + '</td>' +
+          '<td>' + guardHtml + '</td>' +
+          '<td>' + totalHtml + '</td>' +
+          '<td>' + itemsHtml + '</td>' +
+          '<td>' + statusHtml + '</td>' +
           '</tr>';
       });
       html += '</tbody></table>';
+      const loadedText = "已加载 " + list.length + " / " + requestTotal + " 条";
+      const footerText = requestHasMore
+        ? (requestLoadingMore ? "正在加载更多…" : "向下滚动加载更多 · " + loadedText)
+        : loadedText;
+      html += '<div class="request-load-more' + (requestLoadingMore ? ' is-loading' : '') + '">' + escHtml(footerText) + '</div>';
       wrap.innerHTML = html;
       wrap.scrollTop = prevScrollTop;
+      if (requestHasMore && !requestLoadingMore && wrap.clientHeight > 0 && wrap.scrollHeight <= wrap.clientHeight + 40) {
+        setTimeout(() => { loadMoreRequests(); }, 0);
+      }
     }
 
     async function copyTextToClipboard(text) {
@@ -2834,10 +3026,22 @@
       return ok;
     }
 
-    async function copyHistoryField(idx, field) {
-      const entry = historyEntries[idx];
-      if (!entry) return;
-      const val = field === "ph" ? (entry.placeholder || "") : (entry.original || "");
+    function toggleRequestItems(idx) {
+      const rec = requestViewRecords[idx];
+      if (!rec) return;
+      const key = rec.request_id || ("idx-" + idx);
+      if (expandedRequestKeys.has(key)) expandedRequestKeys.delete(key);
+      else expandedRequestKeys.add(key);
+      requestRenderKey = "";
+      renderRequestTable();
+    }
+
+    async function copyRequestField(idx, itemIdx, field) {
+      const rec = requestViewRecords[idx];
+      if (!rec) return;
+      const item = (rec.items || [])[itemIdx];
+      if (!item) return;
+      const val = field === "ph" ? (item.placeholder || "") : (item.original || "");
       if (!val) return;
       const ok = await copyTextToClipboard(val);
       if (ok) {
@@ -2847,43 +3051,91 @@
       }
     }
 
-    function toggleHistoryOriginals() {
-      showHistoryOriginals = !showHistoryOriginals;
-      const btn = el("btnToggleHistoryOrig");
-      if (btn) btn.textContent = showHistoryOriginals ? "隐藏原文" : "显示原文";
-      renderHistoryTable(historyEntries, historyTotal);
+    function toggleRequestOriginals() {
+      showRequestOriginals = !showRequestOriginals;
+      const btn = el("btnToggleRequestOrig");
+      if (btn) btn.textContent = showRequestOriginals ? "隐藏原文" : "显示原文";
+      renderRequestTable();
     }
 
-    function onHistorySearchInput() {
-      if (historySearchTimer) clearTimeout(historySearchTimer);
-      historySearchTimer = setTimeout(() => {
-        fetchHistory().catch(() => {});
-      }, 220);
+    function onRequestSearchInput() {
+      if (requestSearchTimer) clearTimeout(requestSearchTimer);
+      requestSearchTimer = setTimeout(() => {
+        const wrap = el("requestRecordsWrap");
+        if (wrap) wrap.scrollTop = 0;
+        fetchRequestPage(0, "replace");
+      }, 200);
     }
 
-    async function fetchHistory() {
-      const q = el("historySearchInput") ? el("historySearchInput").value.trim() : "";
-      const res = await apiFetch(MGMT_BASE + "/history?limit=100&q=" + encodeURIComponent(q));
-      historyEntries = Array.isArray(res.entries) ? res.entries : [];
-      historyTotal = typeof res.total === "number" ? res.total : historyEntries.length;
-      renderHistoryTable(historyEntries, historyTotal);
-      if (res.storage) renderStorageSummary(res.storage);
+    async function fetchRequestPage(offset, strategy) {
+      const q = el("requestSearchInput") ? el("requestSearchInput").value.trim() : "";
+      const params = new URLSearchParams({
+        limit: String(REQUEST_PAGE_SIZE),
+        offset: String(Math.max(0, offset))
+      });
+      if (q) params.set("q", q);
+      const seq = ++requestFetchSeq;
+      requestLoadingMore = true;
+      requestRenderKey = "";
+      renderRequestTable();
+      try {
+        const res = await apiFetch(MGMT_BASE + "/history?" + params.toString());
+        if (seq !== requestFetchSeq) return;
+        const items = (res.requests || []).filter(rec => Array.isArray(rec.items) && rec.items.length > 0);
+        requestTotal = Number(res.total || 0);
+        if (strategy === "replace") {
+          requestRecords = mergeRequestRecords(items, []);
+        } else if (strategy === "append") {
+          requestRecords = mergeRequestRecords(requestRecords, items);
+        } else {
+          requestRecords = requestTotal === 0 ? [] : mergeRequestRecords(items, requestRecords);
+        }
+        requestHasMore = items.length > 0 && requestRecords.length < requestTotal;
+        requestViewRecords = requestRecords;
+        requestLoadingMore = false;
+        renderRequestTable();
+      } catch (err) {
+        if (seq !== requestFetchSeq) return;
+        requestLoadingMore = false;
+        requestRenderKey = "";
+        renderRequestTable();
+        if (err.status !== 401) showToast("加载请求记录失败：" + err.message, "error");
+      }
     }
 
-    async function clearHistory() {
+    function refreshRequestTable() {
+      return fetchRequestPage(0, "replace");
+    }
+
+    function mergeRequestTableHead() {
+      return fetchRequestPage(0, "merge");
+    }
+
+    function loadMoreRequests() {
+      if (requestLoadingMore || !requestHasMore) return Promise.resolve();
+      return fetchRequestPage(requestRecords.length, "append");
+    }
+
+    async function clearRequests() {
       const confirmed = await askConfirm({
-        title: "清空脱敏历史",
-        message: "将删除全部脱敏记录与统计展示，内存映射池不受影响。此操作不可撤销。",
-        confirmText: "清空历史"
+        title: "清空请求记录",
+        message: "将清空 history.json 中的最近请求记录，不影响累计统计与内存映射池。",
+        confirmText: "清空记录"
       });
       if (!confirmed) return;
       try {
         const res = await apiFetch(MGMT_BASE + "/history/clear", { method: "POST" });
-        historyEntries = [];
-        historyTotal = 0;
-        renderHistoryTable([], 0);
         if (res.storage) renderStorageSummary(res.storage);
-        showToast("脱敏历史已清空", "success");
+        requestFetchSeq++;
+        requestRecords = [];
+        requestViewRecords = [];
+        requestTotal = 0;
+        requestHasMore = false;
+        requestLoadingMore = false;
+        expandedRequestKeys.clear();
+        requestRenderKey = "";
+        renderRequestTable();
+        showToast("请求记录已清空", "success");
       } catch (err) {
         if (err.status !== 401) showToast("清空失败：" + err.message, "error");
       }
@@ -3011,7 +3263,7 @@
     async function resetStats() {
       const confirmed = await askConfirm({
         title: "重置运行统计",
-        message: "将把累计扫描、脱敏、还原与命中统计归零，历史记录和内存映射池不受影响。",
+        message: "仅将累计扫描、脱敏、还原与命中统计归零；请求记录、映射与内存映射池不受影响。",
         confirmText: "重置统计"
       });
       if (!confirmed) return;
@@ -3040,14 +3292,13 @@
       }
     }
 
-    async function loadDashboard(checkGuard) {
-      const q = el("historySearchInput") ? el("historySearchInput").value.trim() : "";
+    async function loadDashboard(checkGuard, refreshRequests = true) {
       const params = new URLSearchParams();
       if (checkGuard) params.set("check_guard", "1");
-      if (q) params.set("q", q);
       const qs = params.toString() ? ("?" + params.toString()) : "";
       const data = await apiFetch(MGMT_BASE + "/dashboard" + qs);
       renderDashboard(data);
+      if (refreshRequests) await refreshRequestTable();
     }
 
     // ---- Init ----
@@ -3058,6 +3309,14 @@
     document.addEventListener("DOMContentLoaded", () => {
       syncTabIndicator(true);
       applyOverviewLayout();
+      const requestWrap = el("requestRecordsWrap");
+      if (requestWrap) {
+        requestWrap.addEventListener("scroll", () => {
+          if (requestWrap.scrollTop + requestWrap.clientHeight >= requestWrap.scrollHeight - 120) {
+            loadMoreRequests();
+          }
+        });
+      }
       startOverviewAutoRefresh();
       loadDashboard(true).catch(() => {});
     });

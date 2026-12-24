@@ -22,7 +22,6 @@ import (
 const (
 	guardModelRepo    = "QuantumNous/astrlink-guard"
 	guardModelVariant = "int8"
-	guardEngineName   = "go"
 )
 
 var (
@@ -254,12 +253,21 @@ func (g *localGuardEngine) DetectBatch(ctx context.Context, texts []string) ([][
 
 func (g *localGuardEngine) Status() GuardStatus {
 	phase, progress, downloaded, total, stage, errMsg := g.state.snapshot()
+	engine := "go"
+	runtimeDetail := "进程内 Go INT8 推理"
+	g.mu.Lock()
+	model := g.model
+	g.mu.Unlock()
+	if model != nil && model.Backend() == "ort" {
+		engine = "ort"
+		runtimeDetail = "进程内 ONNX Runtime INT8 推理"
+	}
 	status := GuardStatus{
 		Enabled:       g.cfg.Enabled,
 		Mode:          "builtin",
 		Model:         guardModelRepo,
 		Variant:       guardModelVariant,
-		Engine:        guardEngineName,
+		Engine:        engine,
 		ModelState:    phase,
 		Progress:      progress,
 		Downloaded:    downloaded,
@@ -267,7 +275,7 @@ func (g *localGuardEngine) Status() GuardStatus {
 		Stage:         stage,
 		Error:         errMsg,
 		WorkerState:   "in-process",
-		RuntimeDetail: "进程内 Go INT8 推理",
+		RuntimeDetail: runtimeDetail,
 	}
 	if phase == "" {
 		status.ModelState = "absent"

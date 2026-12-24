@@ -6,62 +6,43 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
-	"sort"
 	"strings"
 	"sync"
-	"time"
 )
 
-// HistoryEntry stores one deduplicated masking record with original, placeholder, and occurrence count.
-type HistoryEntry struct {
-	Original    string    `json:"original"`
-	Placeholder string    `json:"placeholder,omitempty"`
-	Label       string    `json:"label"`
-	Source      string    `json:"source,omitempty"`
-	Action      string    `json:"action"`
-	Count       int64     `json:"count"`
-	Model       string    `json:"model,omitempty"`
-	Format      string    `json:"format,omitempty"`
-	FirstSeen   time.Time `json:"first_seen"`
-	LastSeen    time.Time `json:"last_seen"`
+const requestHistorySchemaVersion = 2
+
+type legacyHistoryEntry struct {
+	Original    string `json:"original"`
+	Placeholder string `json:"placeholder,omitempty"`
+	Label       string `json:"label"`
 }
 
-// HistoryRecordInput describes one detected or masked item to upsert into HistoryStore.
-type HistoryRecordInput struct {
-	Original    string
-	Placeholder string
-	Label       string
-	Source      string
-	Action      string
-	Model       string
-	Format      string
+type requestHistoryDocument struct {
+	SchemaVersion int             `json:"schema_version"`
+	Requests      []RequestRecord `json:"requests"`
 }
 
-type historyDocument struct {
-	SchemaVersion int            `json:"schema_version"`
-	Entries       []HistoryEntry `json:"entries"`
+// RequestStore persists recent masked request records in history.json.
+// Records are ordered newest-first and capped by maxRequestRecords and maxBytes.
+type RequestStore struct {
+	mu             sync.RWMutex
+	path           string
+	maxBytes       int
+	records        []RequestRecord
+	legacyMappings []VaultMapping
 }
 
-// HistoryStore maintains deduplicated masking history in memory and persists it in compact JSON
-// capped at maxBytes (default 1 MiB).
-type HistoryStore struct {
-	mu       sync.RWMutex
-	path     string
-	maxBytes int
-	entries  []*HistoryEntry
-	index    map[string]*HistoryEntry
-}
-
-// NewHistoryStore loads persisted history from path (if non-empty) and initializes a bounded store.
-func NewHistoryStore(path string, maxBytes int) (*HistoryStore, error) {
+// NewRequestStore loads persisted request records from path and upgrades the
+// retired deduplicated history format in place.
+func NewRequestStore(path string, maxBytes int) (*RequestStore, error) {
 	if maxBytes <= 0 {
 		maxBytes = MaxHistoryFileBytes
 	}
-	store := &HistoryStore{
+	store := &RequestStore{
 		path:     strings.TrimSpace(path),
 		maxBytes: maxBytes,
-		entries:  make([]*HistoryEntry, 0),
-		index:    make(map[string]*HistoryEntry),
+		records:  make([]RequestRecord, 0),
 	}
 	if store.path == "" {
 		return store, nil
@@ -75,316 +56,249 @@ func NewHistoryStore(path string, maxBytes int) (*HistoryStore, error) {
 		return store, fmt.Errorf("read %s: %w", store.path, err)
 	}
 
-	var doc historyDocument
+	var doc struct {
+		SchemaVersion int                  `json:"schema_version"`
+		Requests      []RequestRecord      `json:"requests"`
+		Entries       []legacyHistoryEntry `json:"entries"`
+	}
 	if err := json.Unmarshal(data, &doc); err != nil {
 		return store, fmt.Errorf("decode %s: %w", store.path, err)
 	}
 
-	for _, raw := range doc.Entries {
-		if raw.Original == "" {
-			continue
-		}
-		entry := raw
-		if entry.Count <= 0 {
-			entry.Count = 1
-		}
-		if entry.Action == "" {
-			entry.Action = string(ActionMask)
-		}
-		key := historyKey(entry.Original, entry.Placeholder, entry.Action)
-		if existing, dup := store.index[key]; dup {
-			existing.Count += entry.Count
-			if entry.FirstSeen.Before(existing.FirstSeen) && !entry.FirstSeen.IsZero() {
-				existing.FirstSeen = entry.FirstSeen
+	if doc.Requests != nil {
+		for _, rec := range doc.Requests {
+			rec = normalizeRequestRecord(rec)
+			if len(rec.Items) == 0 {
+				continue
 			}
-			if entry.LastSeen.After(existing.LastSeen) {
-				existing.LastSeen = entry.LastSeen
-				if entry.Model != "" {
-					existing.Model = entry.Model
-				}
-				if entry.Format != "" {
-					existing.Format = entry.Format
-				}
-			}
-			continue
+			store.records = append(store.records, rec)
 		}
-		cp := entry
-		store.index[key] = &cp
-		store.entries = append(store.entries, &cp)
+	} else {
+		// Old deduplicated history is only used to hydrate the in-memory Vault
+		// for the current session; the file is rewritten with request records.
+		for _, entry := range doc.Entries {
+			if entry.Original == "" || entry.Placeholder == "" {
+				continue
+			}
+			store.legacyMappings = append(store.legacyMappings, VaultMapping{
+				Placeholder: entry.Placeholder,
+				Label:       entry.Label,
+				Original:    entry.Original,
+			})
+		}
+		if err := store.saveLocked(); err != nil {
+			return store, err
+		}
+		return store, nil
 	}
 
-	store.mu.Lock()
-	trimmed, encoded, err := store.trimToMaxBytesLocked()
-	store.mu.Unlock()
-	if err != nil {
-		return store, err
-	}
-	if trimmed {
-		if saveErr := writeAtomic(store.path, encoded); saveErr != nil {
-			return store, saveErr
+	fits := store.recordsFitLocked()
+	if !fits {
+		if err := store.saveLocked(); err != nil {
+			return store, err
 		}
 	}
 	return store, nil
 }
 
-// Record deduplicates inputs by (original, placeholder) (or (original, action) when unmasked),
-// increments counts, trims oldest entries if compact JSON exceeds maxBytes, and saves atomically.
-func (h *HistoryStore) Record(inputs []HistoryRecordInput) error {
-	if h == nil || len(inputs) == 0 {
+// Add inserts or replaces one completed request record and persists history.json.
+func (r *RequestStore) Add(record RequestRecord) error {
+	if r == nil {
 		return nil
 	}
-	now := time.Now().UTC()
-
-	h.mu.Lock()
-	defer h.mu.Unlock()
-
-	changed := false
-	for _, in := range inputs {
-		if in.Original == "" {
-			continue
-		}
-		action := strings.TrimSpace(in.Action)
-		if action == "" {
-			action = string(ActionMask)
-		}
-		key := historyKey(in.Original, in.Placeholder, action)
-		if existing, ok := h.index[key]; ok {
-			existing.Count++
-			existing.LastSeen = now
-			if in.Label != "" {
-				existing.Label = in.Label
-			}
-			if in.Source != "" {
-				existing.Source = in.Source
-			}
-			existing.Action = action
-			if in.Model != "" {
-				existing.Model = in.Model
-			}
-			if in.Format != "" {
-				existing.Format = in.Format
-			}
-			changed = true
-			continue
-		}
-
-		entry := &HistoryEntry{
-			Original:    in.Original,
-			Placeholder: in.Placeholder,
-			Label:       in.Label,
-			Source:      in.Source,
-			Action:      action,
-			Count:       1,
-			Model:       in.Model,
-			Format:      in.Format,
-			FirstSeen:   now,
-			LastSeen:    now,
-		}
-		h.index[key] = entry
-		h.entries = append(h.entries, entry)
-		changed = true
-	}
-
-	if !changed {
+	record = normalizeRequestRecord(record)
+	if len(record.Items) == 0 {
 		return nil
 	}
-
-	_, encoded, err := h.trimToMaxBytesLocked()
-	if err != nil {
-		return err
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if record.RequestID != "" {
+		for i := range r.records {
+			if r.records[i].RequestID == record.RequestID {
+				r.records = append(r.records[:i], r.records[i+1:]...)
+				break
+			}
+		}
 	}
-	if h.path == "" {
-		return nil
-	}
-	return writeAtomic(h.path, encoded)
+	r.records = append([]RequestRecord{record}, r.records...)
+	return r.saveLocked()
 }
 
-// Entries returns deduplicated history entries sorted newest-first, optionally filtered by substring query.
-func (h *HistoryStore) Entries(limit int, query string) ([]HistoryEntry, int) {
-	if h == nil {
-		return []HistoryEntry{}, 0
+// UpdateUsage accumulates CPA token counters onto the persisted request record
+// matching by execution RequestID first and inbound TraceID second.
+func (r *RequestStore) UpdateUsage(usage UsageRecord) (bool, error) {
+	if r == nil || (usage.RequestID == "" && usage.TraceID == "") {
+		return false, nil
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	idx := -1
+	if usage.RequestID != "" {
+		for i := range r.records {
+			if r.records[i].RequestID == usage.RequestID {
+				idx = i
+				break
+			}
+		}
+	}
+	if idx < 0 && usage.TraceID != "" {
+		for i := range r.records {
+			if r.records[i].TraceID == usage.TraceID {
+				idx = i
+				break
+			}
+		}
+	}
+	if idx < 0 {
+		return false, nil
+	}
+	applyUsageTokens(&r.records[idx], usage)
+	return true, r.saveLocked()
+}
+
+// Requests returns deep-copied request records newest-first, optionally filtered.
+func (r *RequestStore) Requests(limit int, query string) ([]RequestRecord, int) {
+	out, total := r.RequestsPage(limit, 0, query)
+	return out, total
+}
+
+// RequestsPage returns deep-copied request records newest-first with offset
+// pagination. total is the number of records matching query.
+func (r *RequestStore) RequestsPage(limit, offset int, query string) ([]RequestRecord, int) {
+	if r == nil {
+		return []RequestRecord{}, 0
+	}
+	if offset < 0 {
+		offset = 0
 	}
 	needle := strings.ToLower(strings.TrimSpace(query))
-
-	h.mu.RLock()
-	defer h.mu.RUnlock()
-
-	total := len(h.entries)
-	out := make([]HistoryEntry, 0, min(total, max(limit, total)))
-	for _, entry := range h.entries {
-		if needle != "" && !matchesHistoryQuery(entry, needle) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	total := 0
+	out := make([]RequestRecord, 0)
+	for i := range r.records {
+		rec := &r.records[i]
+		if needle != "" && !matchesRequestQuery(rec, needle) {
 			continue
 		}
-		out = append(out, *entry)
-		if limit > 0 && len(out) >= limit {
-			break
+		if total >= offset && (limit <= 0 || len(out) < limit) {
+			out = append(out, cloneRequestRecord(*rec))
 		}
+		total++
 	}
 	return out, total
 }
 
-// AllMappings returns all persisted placeholder-to-original pairs for hydrating the runtime Vault.
-func (h *HistoryStore) AllMappings() []VaultMapping {
-	if h == nil {
+// AllMappings returns placeholder-to-original mappings from stored request records
+// (plus legacy entries loaded for this session) to hydrate the runtime Vault.
+func (r *RequestStore) AllMappings() []VaultMapping {
+	if r == nil {
 		return nil
 	}
-	h.mu.RLock()
-	defer h.mu.RUnlock()
+	r.mu.RLock()
+	defer r.mu.RUnlock()
 
-	out := make([]VaultMapping, 0, len(h.entries))
-	for _, entry := range h.entries {
-		if entry.Placeholder == "" || entry.Original == "" {
-			continue
+	out := make([]VaultMapping, 0)
+	seen := make(map[string]struct{})
+	add := func(m VaultMapping) {
+		if m.Placeholder == "" || m.Original == "" {
+			return
 		}
-		out = append(out, VaultMapping{
-			Placeholder: entry.Placeholder,
-			Label:       entry.Label,
-			Original:    entry.Original,
-		})
+		key := m.Placeholder + "\x00" + m.Original
+		if _, ok := seen[key]; ok {
+			return
+		}
+		seen[key] = struct{}{}
+		out = append(out, m)
+	}
+	for _, m := range r.legacyMappings {
+		add(m)
+	}
+	for i := range r.records {
+		for _, item := range r.records[i].Items {
+			if item.Placeholder == "" {
+				continue
+			}
+			add(VaultMapping{Placeholder: item.Placeholder, Label: item.Label, Original: item.Original})
+		}
 	}
 	return out
 }
 
-// Clear removes all history entries and persists an empty compact JSON file.
-func (h *HistoryStore) Clear() error {
-	if h == nil {
+// Clear removes all persisted request records and rewrites history.json.
+func (r *RequestStore) Clear() error {
+	if r == nil {
 		return nil
 	}
-	h.mu.Lock()
-	defer h.mu.Unlock()
-
-	h.entries = h.entries[:0]
-	clear(h.index)
-	if h.path == "" {
-		return nil
-	}
-	data, err := json.Marshal(historyDocument{
-		SchemaVersion: storageSchemaVersion,
-		Entries:       []HistoryEntry{},
-	})
-	if err != nil {
-		return err
-	}
-	return writeAtomic(h.path, data)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.records = r.records[:0]
+	r.legacyMappings = nil
+	return r.saveLocked()
 }
 
-func (h *HistoryStore) trimToMaxBytesLocked() (bool, []byte, error) {
-	sort.SliceStable(h.entries, func(i, j int) bool {
-		if !h.entries[i].LastSeen.Equal(h.entries[j].LastSeen) {
-			return h.entries[i].LastSeen.After(h.entries[j].LastSeen)
-		}
-		if h.entries[i].Count != h.entries[j].Count {
-			return h.entries[i].Count > h.entries[j].Count
-		}
-		return h.entries[i].Original < h.entries[j].Original
-	})
-
-	marshalCount := func(n int) ([]byte, error) {
-		slice := make([]HistoryEntry, n)
-		for i := range n {
-			slice[i] = *h.entries[i]
-		}
-		return json.Marshal(historyDocument{
-			SchemaVersion: storageSchemaVersion,
-			Entries:       slice,
+func (r *RequestStore) saveLocked() error {
+	if len(r.records) > maxRequestRecords {
+		r.records = r.records[:maxRequestRecords]
+	}
+	for {
+		data, err := json.Marshal(requestHistoryDocument{
+			SchemaVersion: requestHistorySchemaVersion,
+			Requests:      r.records,
 		})
-	}
-
-	if len(h.entries) == 0 {
-		data, err := marshalCount(0)
-		return false, data, err
-	}
-
-	data, err := marshalCount(len(h.entries))
-	if err != nil {
-		return false, nil, err
-	}
-	if len(data) <= h.maxBytes {
-		return false, data, nil
-	}
-
-	// Drop any single entry that alone exceeds the budget so it cannot wipe normal history.
-	perEntryCap := max(h.maxBytes-64, 0)
-	filtered := make([]*HistoryEntry, 0, len(h.entries))
-	trimmed := false
-	for _, entry := range h.entries {
-		single, singleErr := json.Marshal(entry)
-		if singleErr != nil || len(single) > perEntryCap {
-			trimmed = true
-			continue
+		if err != nil {
+			return err
 		}
-		filtered = append(filtered, entry)
-	}
-	h.entries = filtered
-	if len(h.entries) == 0 {
-		clear(h.index)
-		emptyData, emptyErr := marshalCount(0)
-		return true, emptyData, emptyErr
-	}
-
-	data, err = marshalCount(len(h.entries))
-	if err != nil {
-		return false, nil, err
-	}
-	if len(data) <= h.maxBytes {
-		h.rebuildIndexLocked()
-		return trimmed, data, nil
-	}
-
-	lo, hi := 0, len(h.entries)
-	best := 0
-	var bestData []byte
-	for lo <= hi {
-		mid := (lo + hi) / 2
-		cand, candErr := marshalCount(mid)
-		if candErr != nil {
-			return false, nil, candErr
+		if len(data) <= r.maxBytes || len(r.records) == 0 {
+			if r.path == "" {
+				return nil
+			}
+			return writeAtomic(r.path, data)
 		}
-		if len(cand) <= h.maxBytes {
-			best = mid
-			bestData = cand
-			lo = mid + 1
-		} else {
-			hi = mid - 1
-		}
-	}
-
-	if bestData == nil {
-		var emptyErr error
-		bestData, emptyErr = marshalCount(0)
-		if emptyErr != nil {
-			return false, nil, emptyErr
-		}
-		best = 0
-	}
-
-	if best < len(h.entries) {
-		trimmed = true
-		h.entries = h.entries[:best]
-	}
-	h.rebuildIndexLocked()
-	return trimmed, bestData, nil
-}
-
-func (h *HistoryStore) rebuildIndexLocked() {
-	clear(h.index)
-	for _, entry := range h.entries {
-		key := historyKey(entry.Original, entry.Placeholder, entry.Action)
-		h.index[key] = entry
+		r.records = r.records[:len(r.records)-1]
 	}
 }
 
-func historyKey(original, placeholder, action string) string {
-	if placeholder != "" {
-		return original + "\x00" + placeholder
+func (r *RequestStore) recordsFitLocked() bool {
+	if len(r.records) > maxRequestRecords {
+		r.records = r.records[:maxRequestRecords]
+		return false
 	}
-	return original + "\x00\x00" + action
+	data, err := json.Marshal(requestHistoryDocument{
+		SchemaVersion: requestHistorySchemaVersion,
+		Requests:      r.records,
+	})
+	return err == nil && len(data) <= r.maxBytes
 }
 
-func matchesHistoryQuery(entry *HistoryEntry, needle string) bool {
-	return strings.Contains(strings.ToLower(entry.Original), needle) ||
-		strings.Contains(strings.ToLower(entry.Placeholder), needle) ||
-		strings.Contains(strings.ToLower(entry.Label), needle) ||
-		strings.Contains(strings.ToLower(entry.Source), needle) ||
-		strings.Contains(strings.ToLower(entry.Model), needle)
+func normalizeRequestRecord(rec RequestRecord) RequestRecord {
+	if rec.Items == nil {
+		rec.Items = []RequestItem{}
+	}
+	return rec
+}
+
+func cloneRequestRecord(rec RequestRecord) RequestRecord {
+	rec = normalizeRequestRecord(rec)
+	rec.Items = append([]RequestItem(nil), rec.Items...)
+	if rec.Items == nil {
+		rec.Items = []RequestItem{}
+	}
+	return rec
+}
+
+func matchesRequestQuery(rec *RequestRecord, needle string) bool {
+	for _, s := range []string{rec.RequestID, rec.TraceID, rec.Model, rec.Format, rec.Action, rec.Outcome} {
+		if strings.Contains(strings.ToLower(s), needle) {
+			return true
+		}
+	}
+	for _, item := range rec.Items {
+		for _, s := range []string{item.Original, item.Placeholder, item.Label, item.Source} {
+			if strings.Contains(strings.ToLower(s), needle) {
+				return true
+			}
+		}
+	}
+	return false
 }

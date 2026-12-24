@@ -79,7 +79,7 @@ func NewAstrLinkGuardClient(cfg AstrLinkGuardConfig) *AstrLinkGuardClient {
 		cfg:        cfg,
 		skipLabels: normalizeGuardSkipLabels(cfg.SkipLabels),
 	}
-	if cfg.Endpoint != "" {
+	if cfg.UsesExternal() {
 		client.httpClient = &http.Client{Timeout: externalGuardDetectTimeout}
 	}
 	return client
@@ -98,7 +98,7 @@ func NewAstrLinkGuardClientWithDataDir(cfg AstrLinkGuardConfig, dataDir string) 
 
 // IsExternal reports whether the client targets an external HTTP AstrLink Guard endpoint.
 func (c *AstrLinkGuardClient) IsExternal() bool {
-	return c != nil && c.cfg.Endpoint != ""
+	return c != nil && c.cfg.UsesExternal()
 }
 
 // Prepare loads the in-process model when the guard is enabled.
@@ -269,10 +269,10 @@ func guardModeSummary(cfg AstrLinkGuardConfig) string {
 	if !cfg.Enabled {
 		return "disabled"
 	}
-	if endpoint := strings.TrimSpace(cfg.Endpoint); endpoint != "" {
-		return fmt.Sprintf("enabled: external http (%s)", endpoint)
+	if cfg.UsesExternal() {
+		return fmt.Sprintf("enabled: external http (%s)", strings.TrimSpace(cfg.Endpoint))
 	}
-	return "enabled: in-process go int8"
+	return "enabled: in-process (ONNX Runtime preferred, Go fallback)"
 }
 
 // Detect runs the in-process model or external HTTP service and returns UTF-8 byte spans.

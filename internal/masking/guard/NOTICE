@@ -1,6 +1,8 @@
 This package is ported from github.com/yetone/magpie/internal/pii/guard
 at v0.1.1790, Copyright 2026 Yetone, licensed under the Apache License 2.0.
 
-The CoreML and NPU backends are not included; inference runs on the CPU in Go.
+The CoreML and NPU backends are not included; inference runs on the CPU in Go,
+or through a dynamically loaded ONNX Runtime library (MIT, Copyright Microsoft
+Corporation; header onnxruntime_c_api.h is vendored) when available.
 The AstrLink Guard model (QuantumNous/astrlink-guard) is licensed separately
 under Apache-2.0 and is downloaded by the plugin at runtime.

@@ -166,21 +166,21 @@ func BenchmarkGuardDetect(b *testing.B) {
 	}
 }
 
-func TestRulesFullyCoverShortField(t *testing.T) {
+func TestRulesFullyCoverField(t *testing.T) {
 	email := "alice@gmail.com"
-	if !rulesFullyCoverShortField(email, []Span{{Start: 0, End: len(email)}}) {
+	if !rulesFullyCoverField(email, []Span{{Start: 0, End: len(email)}}) {
 		t.Fatal("expected exact regex span to cover the field")
 	}
 	spaced := "  " + email + "  "
-	if !rulesFullyCoverShortField(spaced, []Span{{Start: 2, End: 2 + len(email)}}) {
+	if !rulesFullyCoverField(spaced, []Span{{Start: 2, End: 2 + len(email)}}) {
 		t.Fatal("expected surrounding whitespace to be ignored in coverage")
 	}
-	if rulesFullyCoverShortField(email+" x", []Span{{Start: 0, End: len(email)}}) {
+	if rulesFullyCoverField(email+" x", []Span{{Start: 0, End: len(email)}}) {
 		t.Fatal("expected uncovered trailing text to require Guard")
 	}
-	long := strings.Repeat("a", guardCoveredShortFieldMaxBytes+1)
-	if rulesFullyCoverShortField(long, []Span{{Start: 0, End: len(long)}}) {
-		t.Fatal("expected fields over the short-field bound to require Guard")
+	long := strings.Repeat("a", 4096)
+	if !rulesFullyCoverField(long, []Span{{Start: 0, End: len(long)}}) {
+		t.Fatal("expected fully covered long field to skip Guard")
 	}
 }
 
@@ -206,6 +206,7 @@ func TestGuardSkipsRegexCoveredShortFields(t *testing.T) {
 
 	cfg := DefaultConfig()
 	cfg.AstrLinkGuard.Enabled = true
+	cfg.AstrLinkGuard.ExternalEnabled = true
 	cfg.AstrLinkGuard.Endpoint = srv.URL + "/detect"
 	if err := svc.UpdateConfig(cfg); err != nil {
 		t.Fatalf("UpdateConfig failed: %v", err)
@@ -294,6 +295,7 @@ func TestGuardBatchDedupesAndRunsConcurrently(t *testing.T) {
 
 	cfg := DefaultConfig()
 	cfg.AstrLinkGuard.Enabled = true
+	cfg.AstrLinkGuard.ExternalEnabled = true
 	cfg.AstrLinkGuard.Endpoint = srv.URL + "/detect"
 	if err := svc.UpdateConfig(cfg); err != nil {
 		t.Fatalf("UpdateConfig failed: %v", err)
@@ -399,6 +401,7 @@ func TestExternalGuardDetectHealthAndFailOpen(t *testing.T) {
 
 	cfg := DefaultConfig()
 	cfg.AstrLinkGuard.Enabled = true
+	cfg.AstrLinkGuard.ExternalEnabled = true
 	cfg.AstrLinkGuard.Endpoint = srv.URL + "/detect"
 	cfg.AstrLinkGuard.Threshold = 0.8
 	cfg.AstrLinkGuard.SkipLabels = []string{"ADDRESS"}

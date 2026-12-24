@@ -34,7 +34,8 @@ Before a request reaches an upstream, secrets, personal information, and custom 
 - **Complete Response Restoration**: Handles both non-streaming JSON and streaming SSE, reassembles placeholders split across chunks, and tolerates minor whitespace or case rewrites; supports OpenAI Chat / Responses, Claude Messages, and Gemini / Gemini CLI, while skipping signed Thinking and `thought: true` blocks.
 - **In-Process AstrLink Guard (Go INT8)**: Runs the `QuantumNous/astrlink-guard` INT8 model for names, addresses, accounts, birth dates, and related entities. Download and checksum-verify the model from the panel before enabling; requests fail open when the model is unavailable.
 - **Three Action Policies**: Mask (`mask`), warn only (`warn`), or strict block (`block`), with per-model and per-format skip lists.
-- **CPAMC-Aligned Control Panel**: Reads the Management Key from the CPA Management Center's same-origin cache, follows host themes (warm white / pure white / dark), and exposes every switch, word list, allowlist, custom rule, and Guard parameter for persistent visual editing, together with Magpie-style live preview, hit history, and statistics.
+- **Request Records**: Shows per masked request the input/output tokens reported by CPA `usage.handle`, the originals and placeholders masked in that request, whether AstrLink Guard ran and its inference duration, total time from masking entry to restore completion, and the request outcome; requests without masking are not recorded, and records are persisted to `history.json` for restart display and mapping restoration.
+- **CPAMC-Aligned Control Panel**: Reads the Management Key from the CPA Management Center's same-origin cache, follows host themes (warm white / pure white / dark), and exposes every switch, word list, allowlist, custom rule, and Guard parameter for persistent visual editing, together with Magpie-style live preview, request records, and statistics.
 - **Minimal Host Configuration**: The host `config.yaml` only needs `enabled`; business settings live in the plugin's own `data/cpa-masking/config.json`.
 
 ---
@@ -59,8 +60,11 @@ CLIProxyAPI host
   ├─► [response.intercept_after / response.intercept_stream_chunk]
   │     └─ restore placeholders from the Vault (including cross-chunk splits and minor rewrites)
   │
+  ├─► [request.complete / usage.handle]
+  │     └─ aggregate total request duration, token usage, and terminal outcome
+  │
   └─► [management_api]
-        ├─ Control panel: configuration / live preview / history / statistics / rule sync
+        ├─ Control panel: configuration / live preview / request records / statistics / rule sync
         └─ Data documents: config.json / history.json / stats.json
 ```
 
@@ -140,10 +144,10 @@ Business settings and runtime data live in the plugin data directory and are wri
 | File | Contents |
 | :--- | :--- |
 | `config.json` | Every policy setting maintained by the panel and APIs, plus the local key used to derive stable placeholders. |
-| `history.json` | Deduplicated placeholder mappings and hit history (capped at 1 MiB), used to restore mappings at startup. |
-| `stats.json` | Request, masked-value, and restored-placeholder counters plus recent events. |
+| `history.json` | Latest 500 masked request records (trimmed by the 1 MiB cap; tokens, Guard timing, total duration, masked originals and placeholders), used at startup for display and mapping restoration; the old deduplicated format is migrated into in-memory mappings and rewritten as request records on startup. |
+| `stats.json` | Request, masked-value, and restored-placeholder counters plus per-label/per-source statistics; request records are not stored here. |
 
-Deleting these files resets the plugin state; the panel also offers separate actions to clear history, clear the Vault, and reset statistics.
+Deleting these files resets the plugin state; the panel also offers separate actions to clear request records, clear the Vault, and reset statistics.
 
 ---
 
@@ -156,22 +160,22 @@ Panel capabilities:
 - Reads the Management Key automatically from the CPA Management Center's same-origin cache (`cli-proxy-auth`, `enc::v2` / `enc::v1`), with no separate login; follows the host's warm white, pure white, and dark themes.
 - Visual configuration for every policy: masking switches, action policy, word lists, allowlists, skipped models/formats, custom rules, and AstrLink Guard parameters, all applied immediately after saving.
 - Magpie-style "try it" live preview: paste a sample to inspect masked output, placeholder highlighting, and restoration without polluting the live conversation mapping pool.
-- Hit history, storage usage, rule source, and statistics, plus one-click synchronization of the official Gitleaks rules.
+- Request records (per-request input/output tokens, masked originals and placeholders, Guard invocation and inference duration, total request duration, and outcome), storage usage, rule source, and statistics, plus one-click synchronization of the official Gitleaks rules.
 
 Management APIs require `Authorization: Bearer <management_key>` or `X-Management-Key: <management_key>`:
 
 | Method | Path suffix after `/v0/management/plugins/cpa-masking` | Description |
 | :--- | :--- | :--- |
 | **`GET`** | `/status` | Plugin version, ABI/schema versions, data directory, rule source, and Vault entry count |
-| **`GET`** | `/dashboard` | Aggregated panel data: configuration, fields, history, statistics, Guard status, and storage |
+| **`GET`** | `/dashboard` | Aggregated panel data: configuration, fields, statistics (including request records), Guard status, and storage |
 | **`GET`** | `/settings` | Read the current configuration and its configurable fields |
 | **`PUT`** | `/settings` | Save configuration and hot-reload it immediately |
 | **`POST`** | `/preview` | Run masking and restoration previews over supplied text |
-| **`GET`** | `/history` | Query deduplicated hit history |
-| **`POST`** | `/history/clear` | Clear hit history |
+| **`GET`** | `/history` | Paginated persisted request records (`limit`, `offset`, `q`; returns `requests`, `total`, `has_more`) |
+| **`POST`** | `/history/clear` | Clear persisted request records and rewrite `history.json` |
 | **`GET`** | `/guard/status` | Read AstrLink Guard runtime status |
 | **`POST`** | `/guard/download` | Download and verify the model files |
-| **`POST`** | `/guard/health` | Read in-process Guard health |
+| **`POST`** | `/guard/health` | Test the active or specified external Guard endpoint (optional `{"endpoint":"..."}` body, no save required) |
 | **`POST`** | `/rules/sync` | Sync the latest Gitleaks rules from GitHub and hot-reload them |
 | **`POST`** | `/stats/reset` | Reset statistics counters |
 | **`POST`** | `/vault/clear` | Clear the in-memory Vault and persisted mappings |
@@ -183,8 +187,8 @@ Management APIs require `Authorization: Bearer <management_key>` or `X-Managemen
 Open the **"规则与策略配置 -> AstrLink Guard 实体识别"** card in the control panel, click **"下载模型"**, wait for verification, then enable the switch and save. The `QuantumNous/astrlink-guard` INT8 model lives under the plugin data directory's `guard/` folder and runs inference in pure Go inside the CPA process:
 
 - Model files are verified with SHA-256; enabling is blocked until the download is complete and valid, and requests fail open when the download fails or the model is not ready.
-- Inference is pure Go and supports Windows, macOS, and Linux on amd64/arm64.
-- Optionally configure an external model request URL (`astrlink_guard.endpoint`) in the panel to call an external HTTP service (`POST /detect` and `GET /health`) without downloading local model files.
+- Inference prefers ONNX Runtime (`libonnxruntime.so` / `onnxruntime.dll` / `libonnxruntime.dylib`, placed next to the model or set via `CPA_MASKING_ORT_LIBRARY`) and falls back to the pure Go INT8 implementation when unavailable; supports Windows, macOS, and Linux on amd64/arm64, `CPA_MASKING_ORT_DISABLE=1` forces Go, and `CPA_MASKING_ORT_THREADS` caps threads. Guard scans message content fields (`messages` / `input` / `contents`) in full during the `before-auth` pass, skips fields fully covered by regex, and reuses the result on `after-auth` without duplicate inference; system prompts, tool definitions, and other non-message fields go through regex only.
+- The panel provides a "Use external AstrLink Guard service" switch (`astrlink_guard.external_enabled`) and an external model request URL (`astrlink_guard.endpoint`): the URL can be saved at any time while the switch decides whether external HTTP (`POST /detect` and `GET /health`) or the built-in model is used. A valid URL can be tested with "Test connection" without saving first.
 
 ---
 

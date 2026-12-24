@@ -57,8 +57,6 @@ type DashboardResponse struct {
 	VaultMaxEntries int            `json:"vault_max_entries"`
 	Stats           StatsSnapshot  `json:"stats"`
 	Guard           GuardStatus    `json:"guard"`
-	History         []HistoryEntry `json:"history"`
-	HistoryTotal    int            `json:"history_total"`
 	Storage         StorageSummary `json:"storage"`
 }
 
@@ -105,8 +103,6 @@ func (s *Service) HandleManagement(
 		ruleCount, ruleSource := s.RuleInfo()
 		checkGuard := query.Get("check_guard") == "1" || strings.EqualFold(query.Get("check_guard"), "true")
 		guardStatus := s.GuardStatus(ctx, checkGuard)
-		histLimit := parsePositiveInt(query.Get("limit"), 100, 1000)
-		historyEntries, historyTotal := s.History(histLimit, query.Get("q"))
 		return jsonManagementResult(http.StatusOK, DashboardResponse{
 			Version:         pluginVersion,
 			Config:          cfg,
@@ -117,8 +113,6 @@ func (s *Service) HandleManagement(
 			VaultMaxEntries: cfg.VaultMaxEntries,
 			Stats:           s.StatsSnapshot(),
 			Guard:           guardStatus,
-			History:         historyEntries,
-			HistoryTotal:    historyTotal,
 			Storage:         s.StorageSummary(),
 		})
 
@@ -179,16 +173,20 @@ func (s *Service) HandleManagement(
 		return jsonManagementResult(http.StatusOK, res)
 
 	case method == http.MethodGet && cleanPath == MgmtBase+"/history":
-		histLimit := parsePositiveInt(query.Get("limit"), 100, 1000)
-		entries, total := s.History(histLimit, query.Get("q"))
+		histLimit := parsePositiveInt(query.Get("limit"), defaultRequestPageSize, 500)
+		histOffset := parsePositiveInt(query.Get("offset"), 0, 1_000_000)
+		requests, total := s.RequestHistory(histLimit, histOffset, query.Get("q"))
 		return jsonManagementResult(http.StatusOK, map[string]any{
-			"entries": entries,
-			"total":   total,
-			"storage": s.StorageSummary(),
+			"requests": requests,
+			"total":    total,
+			"offset":   histOffset,
+			"limit":    histLimit,
+			"has_more": histOffset+len(requests) < total,
+			"storage":  s.StorageSummary(),
 		})
 
 	case method == http.MethodPost && cleanPath == MgmtBase+"/history/clear":
-		if err := s.ClearHistory(); err != nil {
+		if err := s.ClearRequests(); err != nil {
 			return ManagementResult{}, &ManagementError{
 				Code:       "history_clear_failed",
 				Message:    err.Error(),
@@ -216,7 +214,19 @@ func (s *Service) HandleManagement(
 		return jsonManagementResult(http.StatusAccepted, status)
 
 	case method == http.MethodPost && cleanPath == MgmtBase+"/guard/health":
-		return jsonManagementResult(http.StatusOK, s.GuardStatus(ctx, true))
+		var payload struct {
+			Endpoint string `json:"endpoint"`
+		}
+		if strings.TrimSpace(string(body)) != "" {
+			if err := json.Unmarshal(body, &payload); err != nil {
+				return ManagementResult{}, &ManagementError{
+					Code:       "invalid_request",
+					Message:    err.Error(),
+					HTTPStatus: http.StatusBadRequest,
+				}
+			}
+		}
+		return jsonManagementResult(http.StatusOK, s.GuardHealth(ctx, payload.Endpoint))
 
 	case method == http.MethodPost && cleanPath == MgmtBase+"/rules/sync":
 		res, err := s.SyncGitleaksRules(ctx, "")

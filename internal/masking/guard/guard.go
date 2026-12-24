@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"math"
 	"path/filepath"
+	"sync"
 )
 
 // labels are the model's BIO tags, by output index (its labels.json).
@@ -24,10 +25,15 @@ var labels = []string{"O",
 // Files are the model's files Load reads, in its folder.
 var Files = []string{"model_int8.onnx", "model_int8.onnx_data", "tokenizer.json"}
 
-// Model is the model, loaded.
+// Model is the model, loaded. When an ONNX Runtime shared library is
+// available, inference runs through ORT; otherwise it falls back to the
+// in-process Go BERT implementation.
 type Model struct {
-	tok *tokenizer
-	net *net
+	tok   *tokenizer
+	net   *net
+	ort   *ortSession
+	dir   string
+	netMu sync.Mutex
 }
 
 // Span is what the model found: text[Start:End], a Label of its (email,
@@ -56,11 +62,17 @@ const (
 	overlap = 128
 )
 
-// Load reads the model in dir.
+// Load reads the model in dir. It prefers ONNX Runtime when its shared
+// library can be loaded and falls back to the Go BERT runtime otherwise.
 func Load(dir string) (*Model, error) {
 	tok, err := loadTokenizer(filepath.Join(dir, "tokenizer.json"))
 	if err != nil {
 		return nil, fmt.Errorf("tokenizer: %w", err)
+	}
+	m := &Model{tok: tok, dir: dir}
+	if sess, ortErr := loadORT(dir, len(labels)); ortErr == nil {
+		m.ort = sess
+		return m, nil
 	}
 	nt, err := loadNet(filepath.Join(dir, "model_int8.onnx"))
 	if err != nil {
@@ -69,16 +81,48 @@ func Load(dir string) (*Model, error) {
 	if nt.labels != len(labels) {
 		return nil, fmt.Errorf("model: %d labels, not %d", nt.labels, len(labels))
 	}
-	return &Model{tok: tok, net: nt}, nil
+	m.net = nt
+	return m, nil
 }
 
-// Close releases the model's weights and tokenizer for garbage collection.
+// Backend reports the active inference backend, "ort" or "go".
+func (m *Model) Backend() string {
+	if m != nil && m.ort != nil {
+		return "ort"
+	}
+	return "go"
+}
+
+// Close releases the model's weights, runtime session, and tokenizer.
 func (m *Model) Close() {
 	if m == nil {
 		return
 	}
-	m.tok = nil
+	m.ort.Close()
+	m.ort = nil
+	m.netMu.Lock()
 	m.net = nil
+	m.netMu.Unlock()
+	m.tok = nil
+}
+
+func (m *Model) goLogits(idsList [][]int) []float32 {
+	m.netMu.Lock()
+	if m.net == nil && m.dir != "" {
+		if nt, err := loadNet(filepath.Join(m.dir, "model_int8.onnx")); err == nil && nt.labels == len(labels) {
+			m.net = nt
+		}
+	}
+	nt := m.net
+	m.netMu.Unlock()
+	if nt == nil {
+		return nil
+	}
+	segments := make([]int, len(idsList))
+	for i := range idsList {
+		segments[i] = len(idsList[i])
+	}
+	return nt.logitsBatch(idsList, segments)
 }
 
 // Find is what the model finds in text, at Floor, each span with its score.
@@ -96,6 +140,11 @@ type inferenceWindow struct {
 // maxBatchRows bounds how many tokens one forward pass processes, limiting
 // temporary memory while still batching windows from several texts.
 const maxBatchRows = 2048
+
+// maxORTBatchRows bounds padded rows per ONNX Runtime run. One full
+// 512-token window per run keeps int8 activations cache-friendly; shorter
+// windows still batch together up to this row limit.
+const maxORTBatchRows = window + 2
 
 // FindBatch is what the model finds in each text, at Floor, with each span's
 // score. Windows from every text are inferred together in row batches, and
@@ -141,25 +190,59 @@ func (m *Model) FindBatch(texts []string) [][]Span {
 	}
 
 	k := len(labels)
+	useORT := m.ort != nil
 	for i := 0; i < len(windows); {
 		j := i
 		rows := 0
-		for j < len(windows) {
-			n := len(windows[j].ids)
-			if j > i && rows+n > maxBatchRows {
-				break
+		if useORT {
+			maxLen := 0
+			for j < len(windows) {
+				windowLen := len(windows[j].ids)
+				nextMax := max(maxLen, windowLen)
+				if j > i && (j-i+1)*nextMax > maxORTBatchRows {
+					break
+				}
+				maxLen = nextMax
+				j++
 			}
-			rows += n
-			j++
+		} else {
+			for j < len(windows) {
+				n := len(windows[j].ids)
+				if j > i && rows+n > maxBatchRows {
+					break
+				}
+				rows += n
+				j++
+			}
 		}
 		batch := windows[i:j]
 		idsList := make([][]int, len(batch))
-		segments := make([]int, len(batch))
 		for x := range batch {
 			idsList[x] = batch[x].ids
-			segments[x] = len(batch[x].ids)
 		}
-		logits := m.net.logitsBatch(idsList, segments)
+		var logits []float32
+		if useORT {
+			rect, stride, err := m.ort.logitsBatch(idsList, k)
+			if err == nil && len(rect) == len(idsList)*stride*k {
+				totalRows := 0
+				for _, w := range batch {
+					totalRows += len(w.ids)
+				}
+				logits = make([]float32, totalRows*k)
+				rowOffset := 0
+				for x, w := range batch {
+					n := len(w.ids)
+					copy(logits[rowOffset*k:(rowOffset+n)*k], rect[x*stride*k:(x*stride+n)*k])
+					rowOffset += n
+				}
+			}
+		}
+		if logits == nil {
+			logits = m.goLogits(idsList)
+		}
+		if logits == nil {
+			return make([][]Span, len(texts))
+		}
 		rowOffset := 0
 		for _, w := range batch {
 			n := w.end - w.start

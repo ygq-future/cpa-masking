@@ -34,7 +34,8 @@
 - **完整响应还原**：同时处理非流式 JSON 与流式 SSE，自动拼接跨 chunk 截断的占位符并容忍模型轻微空格/大小写改写；支持 OpenAI Chat / Responses、Claude Messages、Gemini / Gemini CLI，自动跳过带签名的 Thinking 与 `thought: true` 块。
 - **进程内 AstrLink Guard（Go INT8）**：运行 `QuantumNous/astrlink-guard` INT8 模型，识别人名、地址、账号、出生日期等实体；在面板手动下载并校验模型后启用；模型不可用时 Fail-Open 放行。
 - **三档处置策略**：脱敏（`mask`）、仅告警（`warn`）与严格拦截（`block`），并可按模型与请求格式跳过脱敏。
-- **CPAMC 对齐控制面板**：自动读取 CPA 管理中心同源缓存中的 Management Key，跟随宿主「暖白 / 纯白 / 暗色」主题；全部开关、词表、白名单、自定义规则与 Guard 参数可视化配置并持久化；内置 Magpie 风格实时预览、命中历史与统计。
+- **请求记录**：按单次脱敏请求展示 CPA `usage.handle` 上报的输入/输出 Token、本次脱敏的原文与占位符、AstrLink Guard 是否调用及推理耗时、从进入脱敏到还原完成的总耗时与请求终态；无脱敏请求不记录，持久化至 `history.json` 供重启后展示与映射恢复。
+- **CPAMC 对齐控制面板**：自动读取 CPA 管理中心同源缓存中的 Management Key，跟随宿主「暖白 / 纯白 / 暗色」主题；全部开关、词表、白名单、自定义规则与 Guard 参数可视化配置并持久化；内置 Magpie 风格实时预览、请求记录与统计。
 - **宿主配置极简无扰**：宿主 `config.yaml` 仅需承载 `enabled`，业务设置统一保存在插件自己的 `data/cpa-masking/config.json`。
 
 ---
@@ -59,8 +60,11 @@ CLIProxyAPI 宿主
   ├─► [response.intercept_after / response.intercept_stream_chunk]
   │     └─ 从 Vault 还原占位符（含跨 chunk 截断与轻微改写）
   │
+  ├─► [request.complete / usage.handle]
+  │     └─ 汇总请求总耗时、Token 用量与终态
+  │
   └─► [management_api]
-        ├─ 控制面板：配置 / 实时预览 / 历史 / 统计 / 规则同步
+        ├─ 控制面板：配置 / 实时预览 / 请求记录 / 统计 / 规则同步
         └─ 数据文档：config.json / history.json / stats.json
 ```
 
@@ -140,10 +144,10 @@ plugins:
 | 文件 | 内容 |
 | :--- | :--- |
 | `config.json` | 面板与接口维护的全部策略设置，以及用于生成稳定占位符的本地密钥。 |
-| `history.json` | 去重的占位符映射与命中去重历史（上限 1 MiB），启动时用于恢复映射。 |
-| `stats.json` | 请求数、脱敏数、还原数与最近事件统计。 |
+| `history.json` | 最近 500 条脱敏请求记录（受 1 MiB 上限裁剪，含 Token、Guard、总耗时、脱敏原文与占位符），启动时用于展示与恢复映射；旧版去重格式在启动时迁移为内存映射并重写为请求记录格式。 |
+| `stats.json` | 请求数、脱敏数、还原数与按类型/来源统计；不保存请求记录。 |
 
-删除上述文件即可重置插件状态；面板也提供清空历史、清空 Vault 与重置统计的独立操作。
+删除上述文件即可重置插件状态；面板也提供清空请求记录、清空 Vault 与重置统计的独立操作。
 
 ---
 
@@ -156,22 +160,22 @@ plugins:
 - 自动从 CPA 管理中心同源缓存（`cli-proxy-auth`、`enc::v2` / `enc::v1`）读取 Management Key，无需重复登录；主题跟随宿主的暖白、纯白与暗色配色。
 - 全部策略可视化配置：脱敏开关、处置策略、词表、白名单、跳过模型/协议、自定义规则与 AstrLink Guard 参数，保存后立即生效。
 - Magpie 风格「试一试」实时预览：粘贴样本即可查看脱敏结果、占位符高亮与原样还原，不污染线上对话映射池。
-- 命中历史、存储占用、规则来源与统计概览；支持一键同步官方 Gitleaks 规则。
+- 请求记录（单次请求的输入/输出 Token、脱敏原文与占位符、Guard 是否调用及推理耗时、请求总耗时与终态）、存储占用、规则来源与统计概览；支持一键同步官方 Gitleaks 规则。
 
 管理 API 均需携带 `Authorization: Bearer <management_key>` 或 `X-Management-Key: <management_key>`：
 
 | 请求方法 | 路由路径（`/v0/management/plugins/cpa-masking` 之后） | 说明 |
 | :--- | :--- | :--- |
 | **`GET`** | `/status` | 插件版本、ABI/Schema 版本、数据目录、规则来源与 Vault 条目数 |
-| **`GET`** | `/dashboard` | 面板聚合数据：配置、字段、历史、统计、Guard 状态与存储概览 |
+| **`GET`** | `/dashboard` | 面板聚合数据：配置、字段、统计（含请求记录）、Guard 状态与存储概览 |
 | **`GET`** | `/settings` | 读取当前配置与可选字段 |
 | **`PUT`** | `/settings` | 保存配置并立即热重载 |
 | **`POST`** | `/preview` | 对给定文本执行脱敏预览与还原预览 |
-| **`GET`** | `/history` | 查询去重命中历史 |
-| **`POST`** | `/history/clear` | 清空命中历史 |
+| **`GET`** | `/history` | 分页查询持久化请求记录（`limit`、`offset`、`q`，返回 `requests`、`total`、`has_more`） |
+| **`POST`** | `/history/clear` | 清空持久化请求记录并重写 `history.json` |
 | **`GET`** | `/guard/status` | 读取 AstrLink Guard 运行状态 |
 | **`POST`** | `/guard/download` | 手动下载并校验模型文件 |
-| **`POST`** | `/guard/health` | 读取进程内 Guard 健康状态 |
+| **`POST`** | `/guard/health` | 测试当前或指定外部 Guard 地址（可传 `{"endpoint":"..."}`，无需先保存） |
 | **`POST`** | `/rules/sync` | 从 GitHub 同步最新 Gitleaks 规则并热重载 |
 | **`POST`** | `/stats/reset` | 重置统计计数 |
 | **`POST`** | `/vault/clear` | 清空内存 Vault 与持久化映射 |
@@ -183,8 +187,8 @@ plugins:
 在控制面板的 **「规则与策略配置 -> AstrLink Guard 实体识别」** 卡片中点击 **「下载模型」**，校验通过后开启开关并保存。模型保存在插件数据目录的 `guard/` 下，由纯 Go 代码在 CPA 进程内直接推理：
 
 - 模型文件使用 SHA-256 校验；未下载、下载不完整或校验未通过时无法启用，下载失败或模型未就绪时自动 Fail-Open 放行。
-- 推理为纯 Go 实现，支持 Windows、macOS 与 Linux 的 amd64/arm64。
-- 也可在面板中配置「外部模型请求地址」（`astrlink_guard.endpoint`），填写后将直接请求外部 HTTP 服务（`POST /detect` 与 `GET /health`），无需下载本地模型。
+- 推理优先加载 ONNX Runtime 动态库（`libonnxruntime.so` / `onnxruntime.dll` / `libonnxruntime.dylib`，可放模型目录或设 `CPA_MASKING_ORT_LIBRARY`），不可用时回退纯 Go INT8 实现；支持 Windows、macOS 与 Linux 的 amd64/arm64，`CPA_MASKING_ORT_DISABLE=1` 可强制 Go，`CPA_MASKING_ORT_THREADS` 可限制线程数。Guard 仅扫描消息内容字段（`messages` / `input` / `contents`）并在 `before-auth` 阶段全量扫描，已被正则完整覆盖的字段跳过，`after-auth` 复用结果不重复推理；系统提示、工具定义等非消息字段仅走正则。
+- 面板提供「使用外部 AstrLink Guard 服务」开关（`astrlink_guard.external_enabled`）与「外部模型请求地址」（`astrlink_guard.endpoint`）：地址可随时填写并保存，是否请求外部 HTTP 服务由开关决定；关闭时使用内置模型。填写合法 URL 后可直接点击「测试连接」验证，无需先保存。
 
 ---
 
