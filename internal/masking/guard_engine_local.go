@@ -77,9 +77,11 @@ var guardModelAssets = []guardAsset{
 }
 
 type localGuardEngine struct {
-	cfg     AstrLinkGuardConfig
-	dataDir string
-	state   guardState
+	cfg        AstrLinkGuardConfig
+	threshold  float64
+	skipLabels map[string]struct{}
+	dataDir    string
+	state      guardState
 
 	baseCtx    context.Context
 	baseCancel context.CancelFunc
@@ -92,6 +94,8 @@ func newLocalGuardEngine(cfg AstrLinkGuardConfig, dataDir string) localGuard {
 	ctx, cancel := context.WithCancel(context.Background())
 	engine := &localGuardEngine{
 		cfg:        cfg,
+		threshold:  normalizeGuardThreshold(cfg.Threshold),
+		skipLabels: normalizeGuardSkipLabels(cfg.SkipLabels),
 		dataDir:    strings.TrimSpace(dataDir),
 		baseCtx:    ctx,
 		baseCancel: cancel,
@@ -184,52 +188,66 @@ func (g *localGuardEngine) Detect(ctx context.Context, text string) ([]Span, err
 	if strings.TrimSpace(text) == "" {
 		return nil, nil
 	}
+	out, err := g.DetectBatch(ctx, []string{text})
+	if len(out) == 0 {
+		return nil, err
+	}
+	return out[0], err
+}
+
+func (g *localGuardEngine) DetectBatch(ctx context.Context, texts []string) ([][]Span, error) {
+	out := make([][]Span, len(texts))
+	hasText := false
+	for _, text := range texts {
+		if strings.TrimSpace(text) != "" {
+			hasText = true
+			break
+		}
+	}
+	if !hasText {
+		return out, nil
+	}
 	if phase, _, _, _, _, _ := g.state.snapshot(); phase != "ready" {
-		return nil, errGuardNotReady
+		return out, errGuardNotReady
 	}
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return out, err
 	}
 
 	g.mu.Lock()
 	model := g.model
 	g.mu.Unlock()
 	if model == nil {
-		return nil, errGuardNotReady
+		return out, errGuardNotReady
 	}
 
-	threshold := g.cfg.Threshold
-	if threshold <= 0 || threshold > 1 {
-		threshold = 0.8
-	}
-	skip := make(map[string]struct{}, len(g.cfg.SkipLabels))
-	for _, label := range g.cfg.SkipLabels {
-		label = strings.ToLower(strings.TrimSpace(label))
-		if label != "" {
-			skip[label] = struct{}{}
-		}
-	}
-
-	found := model.Find(text)
-	out := make([]Span, 0, len(found))
-	for _, sp := range found {
-		if sp.Score < threshold {
+	found := model.FindBatch(texts)
+	for i, text := range texts {
+		if strings.TrimSpace(text) == "" {
 			continue
 		}
-		label := mapGuardLabel(sp.Label)
-		if _, ignored := skip[strings.ToLower(label)]; ignored {
-			continue
+		spans := found[i]
+		filtered := make([]Span, 0, len(spans))
+		for _, sp := range spans {
+			if sp.Score < g.threshold {
+				continue
+			}
+			label := mapGuardLabel(sp.Label)
+			if _, ignored := g.skipLabels[strings.ToLower(label)]; ignored {
+				continue
+			}
+			if sp.Start < 0 || sp.End > len(text) || sp.Start >= sp.End {
+				continue
+			}
+			filtered = append(filtered, Span{
+				Start:  sp.Start,
+				End:    sp.End,
+				Label:  label,
+				Source: "astrlink_guard",
+				Score:  sp.Score,
+			})
 		}
-		if sp.Start < 0 || sp.End > len(text) || sp.Start >= sp.End {
-			continue
-		}
-		out = append(out, Span{
-			Start:  sp.Start,
-			End:    sp.End,
-			Label:  label,
-			Source: "astrlink_guard",
-			Score:  sp.Score,
-		})
+		out[i] = filtered
 	}
 	return out, nil
 }

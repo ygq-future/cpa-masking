@@ -206,21 +206,39 @@ func quant(x []float32) (q []uint8, scale float32, zp int32) {
 	return q, scale, zp
 }
 
-// matmul is x [rows, m.k] quantized, times m: float32(Σ (x-xz)(w-wz)) *
-// (xs*ws), as MatMulInteger, Cast and Mul do it, in out [rows, m.n]. The
-// kernels take int8 on both sides, so x's uint8 q goes as q-128, and
-// Σ q·w = Σ (q-128)·w + 128·Σ w.
-func (m *qmat) matmul(x []float32, rows int) []float32 {
-	q, xs, xz := quant(x)
-	s := make([]int8, len(q))
+// matmul is x [rows, m.k] quantized per attention segment, times m:
+// float32(Σ (x-xz)(w-wz)) * (xs*ws), as MatMulInteger, Cast and Mul do it,
+// in out [rows, m.n]. Each segment reproduces the quantization of a single
+// window inferred on its own. The kernels take int8 on both sides, so x's
+// uint8 q goes as q-128, and Σ q·w = Σ (q-128)·w + 128·Σ w.
+func (m *qmat) matmul(x []float32, rows int, segments []int) []float32 {
+	s := make([]int8, rows*m.k)
 	xsum := make([]int32, rows)
-	for r := range rows {
-		var sum int32
-		for i, v := range q[r*m.k : r*m.k+m.k] {
-			sum += int32(v)
-			s[r*m.k+i] = int8(int32(v) - 128)
+	xs := make([]float32, rows)
+	xz := make([]int32, rows)
+	quantize := func(r0, r1 int) {
+		q, scale, zp := quant(x[r0*m.k : r1*m.k])
+		for r := r0; r < r1; r++ {
+			xs[r], xz[r] = scale, zp
+			row := q[(r-r0)*m.k : (r-r0+1)*m.k]
+			var sum int32
+			for i, v := range row {
+				sum += int32(v)
+				s[r*m.k+i] = int8(int32(v) - 128)
+			}
+			xsum[r] = sum
 		}
-		xsum[r] = sum
+	}
+	r0 := 0
+	for _, n := range segments {
+		r1 := min(r0+n, rows)
+		if r1 > r0 {
+			quantize(r0, r1)
+		}
+		r0 = r1
+	}
+	if r0 < rows {
+		quantize(r0, rows)
 	}
 	out := make([]float32, rows*m.n)
 	groups := (m.n + 3) / 4
@@ -238,11 +256,12 @@ func (m *qmat) matmul(x []float32, rows int) []float32 {
 						acc[j] = dot(a, m.w[(c0+j)*m.k:(c0+j+1)*m.k])
 					}
 				}
+				xzr, xsr := xz[r], xs[r]
 				for j := range nc {
 					c := c0 + j
 					wz := m.zp[c]
-					v := acc[j] + 128*m.sum[c] - wz*xsum[r] - xz*m.sum[c] + int32(m.k)*xz*wz
-					out[r*m.n+c] = float32(v) * (xs * m.scale[c])
+					v := acc[j] + 128*m.sum[c] - wz*xsum[r] - xzr*m.sum[c] + int32(m.k)*xzr*wz
+					out[r*m.n+c] = float32(v) * (xsr * m.scale[c])
 				}
 			}
 		}
@@ -294,58 +313,68 @@ func layerNorm(x []float32, rows int, w, b []float32) {
 	}
 }
 
-// logits are the classifier's scores for each of ids, a sequence of up to
-// maxPos tokens with its <s> and </s>: [len(ids), labels].
-func (nt *net) logits(ids []int) []float32 {
-	return nt.encode(nt.embed(ids, 0), len(ids))
+// logitsBatch are the classifier's scores for each sequence of ids, each a
+// sequence of up to maxPos tokens with its <s> and </s>. All sequences are
+// concatenated into one [rows, labels] forward pass; segments gives each
+// sequence's row count.
+func (nt *net) logitsBatch(idsList [][]int, segments []int) []float32 {
+	rows := 0
+	for _, n := range segments {
+		rows += n
+	}
+	return nt.encodeBatch(nt.embedBatch(idsList, rows), rows, segments)
 }
 
-// embed is the layer-normed embeddings of ids, [len(ids), hidden], in a
-// slice of at least rows rows (the rest zero).
-func (nt *net) embed(ids []int, rows int) []float32 {
-	n := len(ids)
-	x := make([]float32, max(n, rows)*hidden)
-	for t, id := range ids {
-		row := x[t*hidden : t*hidden+hidden]
-		w := nt.word[id*hidden : id*hidden+hidden]
-		p := nt.pos[int(nt.posIDs[t])*hidden:]
-		for i := range row {
-			row[i] = (float32(int32(w[i])-nt.wordZP[i])*nt.wordScale[i] + nt.typ[i]) + p[i]
+// embedBatch is the layer-normed embeddings of every sequence's ids,
+// concatenated into [rows, hidden].
+func (nt *net) embedBatch(idsList [][]int, rows int) []float32 {
+	x := make([]float32, rows*hidden)
+	off := 0
+	for _, ids := range idsList {
+		for t, id := range ids {
+			row := x[(off+t)*hidden : (off+t+1)*hidden]
+			w := nt.word[id*hidden : id*hidden+hidden]
+			p := nt.pos[int(nt.posIDs[t])*hidden:]
+			for i := range row {
+				row[i] = (float32(int32(w[i])-nt.wordZP[i])*nt.wordScale[i] + nt.typ[i]) + p[i]
+			}
 		}
+		off += len(ids)
 	}
-	layerNorm(x, n, nt.embLNw, nt.embLNb)
+	layerNorm(x, rows, nt.embLNw, nt.embLNb)
 	return x
 }
 
-// encode is the classifier's scores for embeddings x of n tokens.
-func (nt *net) encode(x []float32, n int) []float32 {
+// encodeBatch is the classifier's scores for embeddings x of rows tokens.
+// segments gives the row count of each independent attention sequence.
+func (nt *net) encodeBatch(x []float32, rows int, segments []int) []float32 {
 	for i := range nt.layers {
 		l := &nt.layers[i]
-		qkv := l.qkv.matmul(x, n)
-		for t := range n {
+		qkv := l.qkv.matmul(x, rows, segments)
+		for t := range rows {
 			row := qkv[t*3*hidden : t*3*hidden+3*hidden]
 			for i, b := range l.qkvBias {
 				row[i] += b
 			}
 		}
-		ctx := attention(qkv, n)
-		a := l.attnOut.matmul(ctx, n)
-		skipNorm(a, x, n, l.attnBias, l.ln1w, l.ln1b)
+		ctx := attentionBatch(qkv, segments)
+		a := l.attnOut.matmul(ctx, rows, segments)
+		skipNorm(a, x, rows, l.attnBias, l.ln1w, l.ln1b)
 		x = a
-		h := l.up.matmul(x, n)
-		for t := range n {
+		h := l.up.matmul(x, rows, segments)
+		for t := range rows {
 			row := h[t*inter : t*inter+inter]
 			for i, v := range row {
 				v += l.upBias[i]
 				row[i] = gelu(v) * l.smooth[i]
 			}
 		}
-		o := l.down.matmul(h, n)
-		skipNorm(o, x, n, l.downBias, l.ln2w, l.ln2b)
+		o := l.down.matmul(h, rows, segments)
+		skipNorm(o, x, rows, l.downBias, l.ln2w, l.ln2b)
 		x = o
 	}
-	out := nt.cls.matmul(x, n)
-	for t := range n {
+	out := nt.cls.matmul(x, rows, segments)
+	for t := range rows {
 		row := out[t*nt.labels : t*nt.labels+nt.labels]
 		for i := range row {
 			row[i] = nt.clsBias[i] + row[i]
@@ -366,47 +395,88 @@ func skipNorm(out, skip []float32, rows int, bias, w, b []float32) {
 	layerNorm(out, rows, w, b)
 }
 
-// attention is the self-attention of qkv [n, 3*hidden] (Q, K, V side by
-// side, each head's 32 columns together), every token seeing every other.
-func attention(qkv []float32, n int) []float32 {
+type attentionSegment struct {
+	n, np             int
+	qkvOff, ctxOff    int
+	qOff, ktOff, vOff int
+	taskOff           int
+}
+
+// attentionBatch is the self-attention of each independent sequence in qkv
+// (Q, K, V side by side, each head's 32 columns together), every token in a
+// sequence seeing every other in it. Sequences are concatenated along rows,
+// and all heads' tokens are split across the shared CPU worker split.
+func attentionBatch(qkv []float32, segments []int) []float32 {
 	const d = hidden / heads
 	scale := float32(1 / math.Sqrt(d))
-	ctx := make([]float32, n*hidden)
-	// Each head's q and v laid out [n][d], and its k transposed, [d][np]
-	// with np = n rounded up to 16 (the rest zero), so the kernels read
-	// contiguous rows.
-	np := (n + 15) &^ 15
-	q := make([]float32, heads*n*d)
-	kt := make([]float32, heads*d*np)
-	v := make([]float32, heads*n*d)
-	for t := range n {
-		row := qkv[t*3*hidden : t*3*hidden+3*hidden]
-		for h := range heads {
-			o := (h*n + t) * d
-			copy(q[o:o+d], row[h*d:h*d+d])
-			copy(v[o:o+d], row[2*hidden+h*d:2*hidden+h*d+d])
-			for i, x := range row[hidden+h*d : hidden+h*d+d] {
-				kt[(h*d+i)*np+t] = x
+	segs := make([]attentionSegment, len(segments))
+	totalCtx, totalQ, totalKT, totalV, totalTasks, maxNP := 0, 0, 0, 0, 0, 0
+	for i, n := range segments {
+		np := (n + 15) &^ 15
+		segs[i] = attentionSegment{
+			n:       n,
+			np:      np,
+			qkvOff:  totalCtx * 3,
+			ctxOff:  totalCtx,
+			qOff:    totalQ,
+			ktOff:   totalKT,
+			vOff:    totalV,
+			taskOff: totalTasks,
+		}
+		totalCtx += n * hidden
+		totalQ += heads * n * d
+		totalKT += heads * d * np
+		totalV += heads * n * d
+		totalTasks += heads * n
+		maxNP = max(maxNP, np)
+	}
+	ctx := make([]float32, totalCtx)
+	if len(segs) == 0 {
+		return ctx
+	}
+	q := make([]float32, totalQ)
+	kt := make([]float32, totalKT)
+	v := make([]float32, totalV)
+	for _, s := range segs {
+		for t := range s.n {
+			row := qkv[s.qkvOff+t*3*hidden : s.qkvOff+t*3*hidden+3*hidden]
+			for h := range heads {
+				o := (h*s.n + t) * d
+				copy(q[s.qOff+o:s.qOff+o+d], row[h*d:h*d+d])
+				copy(v[s.vOff+o:s.vOff+o+d], row[2*hidden+h*d:2*hidden+h*d+d])
+				for i, x := range row[hidden+h*d : hidden+h*d+d] {
+					kt[s.ktOff+(h*d+i)*s.np+t] = x
+				}
 			}
 		}
 	}
-	parallel(heads*n, func(a, b int) {
-		p := make([]float32, np)
+	parallel(totalTasks, func(a, b int) {
+		p := make([]float32, maxNP)
 		var qs, c [d]float32
+		si := 0
+		for si+1 < len(segs) && a >= segs[si+1].taskOff {
+			si++
+		}
 		for j := a; j < b; j++ {
-			h, t := j/n, j%n
-			for i, x := range q[(h*n+t)*d : (h*n+t)*d+d] {
+			for si+1 < len(segs) && j >= segs[si+1].taskOff {
+				si++
+			}
+			s := &segs[si]
+			local := j - s.taskOff
+			h, t := local/s.n, local%s.n
+			qo := s.qOff + (h*s.n+t)*d
+			for i, x := range q[qo : qo+d] {
 				qs[i] = x * scale
 			}
-			scores(&qs, kt[h*d*np:(h+1)*d*np], p)
-			ps := p[:n]
+			scores(&qs, kt[s.ktOff+h*d*s.np:s.ktOff+(h+1)*d*s.np], p[:s.np])
+			ps := p[:s.n]
 			mx := float32(math.Inf(-1))
-			for _, s := range ps {
-				mx = max(mx, s)
+			for _, sc := range ps {
+				mx = max(mx, sc)
 			}
 			var sum float32
-			for u, s := range ps {
-				e := expf(s - mx)
+			for u, sc := range ps {
+				e := expf(sc - mx)
 				ps[u] = e
 				sum += e
 			}
@@ -415,8 +485,9 @@ func attention(qkv []float32, n int) []float32 {
 				ps[u] *= inv
 			}
 			c = [d]float32{}
-			mix(&c, ps, v[h*n*d:(h+1)*n*d])
-			copy(ctx[t*hidden+h*d:t*hidden+h*d+d], c[:])
+			mix(&c, ps, v[s.vOff+h*s.n*d:s.vOff+(h+1)*s.n*d])
+			dst := s.ctxOff + t*hidden + h*d
+			copy(ctx[dst:dst+d], c[:])
 		}
 	})
 	return ctx

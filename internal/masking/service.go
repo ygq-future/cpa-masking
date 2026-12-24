@@ -641,25 +641,28 @@ func (s *Service) InterceptRequest(ctx context.Context, req RequestInterceptRequ
 	var redactedPaths []string
 	modified := false
 
-	redactString := func(path, val string) (string, error) {
-		out, dets, items, _, err := redactor.redactWithDetails(ctx, val)
-		if err != nil {
-			return val, err
+	var fields []requestTextField
+	collectRequestFields(root, func(path, val string, set func(string)) {
+		fields = append(fields, requestTextField{path: path, value: val, set: set})
+	})
+	if len(fields) > 0 {
+		texts := make([]string, len(fields))
+		for i := range fields {
+			texts[i] = fields[i].value
 		}
-		if len(dets) > 0 {
-			allDetections = append(allDetections, dets...)
-			allItems = append(allItems, items...)
-			redactedPaths = append(redactedPaths, path)
-			if out != val {
+		results := redactor.redactBatch(ctx, texts)
+		for i, field := range fields {
+			res := results[i]
+			if res.Masked != field.value {
+				field.set(res.Masked)
 				modified = true
 			}
+			if len(res.Detections) > 0 {
+				allDetections = append(allDetections, res.Detections...)
+				allItems = append(allItems, res.Items...)
+				redactedPaths = append(redactedPaths, field.path)
+			}
 		}
-		return out, nil
-	}
-
-	if err := walkAndRedactRequest(root, redactString); err != nil {
-		s.saveStatsIfDirty()
-		return RequestInterceptResponse{}, err
 	}
 
 	if len(allDetections) == 0 {
@@ -1055,41 +1058,31 @@ func isPlaceholderBodyRune(r rune) bool {
 	return (r >= 'A' && r <= 'Z') || (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '_' || r == ' ' || r == '}'
 }
 
-func walkAndRedactRequest(root map[string]any, fn func(path, s string) (string, error)) error {
+type requestTextField struct {
+	path  string
+	value string
+	set   func(string)
+}
+
+func collectRequestFields(root map[string]any, collect func(path, value string, set func(string))) {
 	if inner, ok := root["request"].(map[string]any); ok {
-		if err := walkAndRedactRequest(inner, fn); err != nil {
-			return err
-		}
+		collectRequestFields(inner, collect)
 	}
 
 	if s, ok := root["instructions"].(string); ok {
-		out, err := fn("instructions", s)
-		if err != nil {
-			return err
-		}
-		root["instructions"] = out
+		collect("instructions", s, func(out string) { root["instructions"] = out })
 	}
 
 	if s, ok := root["prompt"].(string); ok {
-		out, err := fn("prompt", s)
-		if err != nil {
-			return err
-		}
-		root["prompt"] = out
+		collect("prompt", s, func(out string) { root["prompt"] = out })
 	}
 
 	if sys, ok := root["system"]; ok {
 		switch v := sys.(type) {
 		case string:
-			out, err := fn("system", v)
-			if err != nil {
-				return err
-			}
-			root["system"] = out
+			collect("system", v, func(out string) { root["system"] = out })
 		case []any:
-			if err := redactContentBlocks("system", v, fn); err != nil {
-				return err
-			}
+			collectContentBlocks("system", v, collect)
 		}
 	}
 
@@ -1102,15 +1095,9 @@ func walkAndRedactRequest(root map[string]any, fn func(path, s string) (string, 
 			prefix := fmt.Sprintf("messages[%d].content", i)
 			switch content := msgMap["content"].(type) {
 			case string:
-				out, err := fn(prefix, content)
-				if err != nil {
-					return err
-				}
-				msgMap["content"] = out
+				collect(prefix, content, func(out string) { msgMap["content"] = out })
 			case []any:
-				if err := redactContentBlocks(prefix, content, fn); err != nil {
-					return err
-				}
+				collectContentBlocks(prefix, content, collect)
 			}
 		}
 	}
@@ -1118,11 +1105,7 @@ func walkAndRedactRequest(root map[string]any, fn func(path, s string) (string, 
 	if inp, ok := root["input"]; ok {
 		switch v := inp.(type) {
 		case string:
-			out, err := fn("input", v)
-			if err != nil {
-				return err
-			}
-			root["input"] = out
+			collect("input", v, func(out string) { root["input"] = out })
 		case []any:
 			for i, item := range v {
 				itemMap, ok := item.(map[string]any)
@@ -1131,26 +1114,16 @@ func walkAndRedactRequest(root map[string]any, fn func(path, s string) (string, 
 				}
 				if itemType, _ := itemMap["type"].(string); itemType == "function_call_output" {
 					if outStr, ok := itemMap["output"].(string); ok {
-						out, err := fn(fmt.Sprintf("input[%d].output", i), outStr)
-						if err != nil {
-							return err
-						}
-						itemMap["output"] = out
+						collect(fmt.Sprintf("input[%d].output", i), outStr, func(out string) { itemMap["output"] = out })
 					}
 					continue
 				}
 				prefix := fmt.Sprintf("input[%d].content", i)
 				switch content := itemMap["content"].(type) {
 				case string:
-					out, err := fn(prefix, content)
-					if err != nil {
-						return err
-					}
-					itemMap["content"] = out
+					collect(prefix, content, func(out string) { itemMap["content"] = out })
 				case []any:
-					if err := redactContentBlocks(prefix, content, fn); err != nil {
-						return err
-					}
+					collectContentBlocks(prefix, content, collect)
 				}
 			}
 		}
@@ -1159,9 +1132,7 @@ func walkAndRedactRequest(root map[string]any, fn func(path, s string) (string, 
 	for _, key := range []string{"systemInstruction", "system_instruction"} {
 		if si, ok := root[key].(map[string]any); ok {
 			if parts, ok := si["parts"].([]any); ok {
-				if err := redactGeminiParts(key+".parts", parts, fn); err != nil {
-					return err
-				}
+				collectGeminiParts(key+".parts", parts, collect)
 			}
 		}
 	}
@@ -1173,17 +1144,13 @@ func walkAndRedactRequest(root map[string]any, fn func(path, s string) (string, 
 				continue
 			}
 			if parts, ok := cMap["parts"].([]any); ok {
-				if err := redactGeminiParts(fmt.Sprintf("contents[%d].parts", i), parts, fn); err != nil {
-					return err
-				}
+				collectGeminiParts(fmt.Sprintf("contents[%d].parts", i), parts, collect)
 			}
 		}
 	}
-
-	return nil
 }
 
-func redactContentBlocks(prefix string, blocks []any, fn func(path, s string) (string, error)) error {
+func collectContentBlocks(prefix string, blocks []any, collect func(path, value string, set func(string))) {
 	for i, b := range blocks {
 		bMap, ok := b.(map[string]any)
 		if !ok {
@@ -1196,30 +1163,19 @@ func redactContentBlocks(prefix string, blocks []any, fn func(path, s string) (s
 		if blockType == "tool_result" {
 			switch content := bMap["content"].(type) {
 			case string:
-				out, err := fn(fmt.Sprintf("%s[%d].content", prefix, i), content)
-				if err != nil {
-					return err
-				}
-				bMap["content"] = out
+				collect(fmt.Sprintf("%s[%d].content", prefix, i), content, func(out string) { bMap["content"] = out })
 			case []any:
-				if err := redactContentBlocks(fmt.Sprintf("%s[%d].content", prefix, i), content, fn); err != nil {
-					return err
-				}
+				collectContentBlocks(fmt.Sprintf("%s[%d].content", prefix, i), content, collect)
 			}
 			continue
 		}
 		if text, ok := bMap["text"].(string); ok {
-			out, err := fn(fmt.Sprintf("%s[%d].text", prefix, i), text)
-			if err != nil {
-				return err
-			}
-			bMap["text"] = out
+			collect(fmt.Sprintf("%s[%d].text", prefix, i), text, func(out string) { bMap["text"] = out })
 		}
 	}
-	return nil
 }
 
-func redactGeminiParts(prefix string, parts []any, fn func(path, s string) (string, error)) error {
+func collectGeminiParts(prefix string, parts []any, collect func(path, value string, set func(string))) {
 	for i, p := range parts {
 		pMap, ok := p.(map[string]any)
 		if !ok {
@@ -1229,12 +1185,7 @@ func redactGeminiParts(prefix string, parts []any, fn func(path, s string) (stri
 			continue
 		}
 		if text, ok := pMap["text"].(string); ok {
-			out, err := fn(fmt.Sprintf("%s[%d].text", prefix, i), text)
-			if err != nil {
-				return err
-			}
-			pMap["text"] = out
+			collect(fmt.Sprintf("%s[%d].text", prefix, i), text, func(out string) { pMap["text"] = out })
 		}
 	}
-	return nil
 }

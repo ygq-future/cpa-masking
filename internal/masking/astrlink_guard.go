@@ -15,8 +15,9 @@ import (
 )
 
 const (
-	externalGuardDetectTimeout = 5 * time.Second
-	externalGuardHealthTimeout = 2 * time.Second
+	externalGuardDetectTimeout  = 5 * time.Second
+	externalGuardHealthTimeout  = 2 * time.Second
+	externalGuardMaxConcurrency = 8
 )
 
 // AstrLinkGuardClient runs the in-process guard engine or calls an external HTTP endpoint.
@@ -53,19 +54,30 @@ type GuardStatus struct {
 	ModelDir      string `json:"model_dir,omitempty"`
 }
 
+func normalizeGuardSkipLabels(items []string) map[string]struct{} {
+	skip := make(map[string]struct{}, len(items))
+	for _, label := range items {
+		label = strings.ToLower(strings.TrimSpace(label))
+		if label != "" {
+			skip[label] = struct{}{}
+		}
+	}
+	return skip
+}
+
+func normalizeGuardThreshold(threshold float64) float64 {
+	if threshold <= 0 || threshold > 1 {
+		return 0.8
+	}
+	return threshold
+}
+
 // NewAstrLinkGuardClient creates a client for the in-process or external HTTP engine.
 func NewAstrLinkGuardClient(cfg AstrLinkGuardConfig) *AstrLinkGuardClient {
 	cfg.Endpoint = strings.TrimSpace(cfg.Endpoint)
-	skip := make(map[string]struct{}, len(cfg.SkipLabels))
-	for _, l := range cfg.SkipLabels {
-		l = strings.ToLower(strings.TrimSpace(l))
-		if l != "" {
-			skip[l] = struct{}{}
-		}
-	}
 	client := &AstrLinkGuardClient{
 		cfg:        cfg,
-		skipLabels: skip,
+		skipLabels: normalizeGuardSkipLabels(cfg.SkipLabels),
 	}
 	if cfg.Endpoint != "" {
 		client.httpClient = &http.Client{Timeout: externalGuardDetectTimeout}
@@ -268,13 +280,58 @@ func (c *AstrLinkGuardClient) Detect(ctx context.Context, text string) ([]Span, 
 	if c == nil || !c.cfg.Enabled || strings.TrimSpace(text) == "" {
 		return nil, nil
 	}
-	if c.IsExternal() {
-		return c.detectExternal(ctx, text)
+	out, err := c.DetectBatch(ctx, []string{text})
+	if len(out) == 0 {
+		return nil, err
 	}
-	if c.local == nil {
-		return nil, errGuardNotReady
+	return out[0], err
+}
+
+// DetectBatch runs the in-process model or external HTTP service over every
+// non-empty text. Identical texts are detected once; the in-process model
+// infers all texts in row batches, while external requests run concurrently.
+func (c *AstrLinkGuardClient) DetectBatch(ctx context.Context, texts []string) ([][]Span, error) {
+	out := make([][]Span, len(texts))
+	if c == nil || !c.cfg.Enabled || len(texts) == 0 {
+		return out, nil
 	}
-	return c.local.Detect(ctx, text)
+	unique := make([]string, 0, len(texts))
+	refs := make([]int, len(texts))
+	index := make(map[string]int, len(texts))
+	for i, text := range texts {
+		refs[i] = -1
+		if strings.TrimSpace(text) == "" {
+			continue
+		}
+		if u, ok := index[text]; ok {
+			refs[i] = u
+			continue
+		}
+		u := len(unique)
+		index[text] = u
+		unique = append(unique, text)
+		refs[i] = u
+	}
+	if len(unique) == 0 {
+		return out, nil
+	}
+
+	var uniqueSpans [][]Span
+	var err error
+	switch {
+	case c.IsExternal():
+		uniqueSpans, err = c.detectExternalBatch(ctx, unique)
+	case c.local == nil:
+		return out, errGuardNotReady
+	default:
+		uniqueSpans, err = c.local.DetectBatch(ctx, unique)
+	}
+	for i, u := range refs {
+		if u >= 0 && u < len(uniqueSpans) {
+			out[i] = uniqueSpans[u]
+		}
+	}
+	return out, err
 }
 
 type guardDetectRequest struct {
@@ -337,10 +394,7 @@ func (c *AstrLinkGuardClient) detectExternal(ctx context.Context, text string) (
 		runeOffsets = buildRuneByteOffsets(text)
 	}
 
-	threshold := c.cfg.Threshold
-	if threshold <= 0 || threshold > 1 {
-		threshold = 0.8
-	}
+	threshold := normalizeGuardThreshold(c.cfg.Threshold)
 
 	out := make([]Span, 0, len(parsed.Spans))
 	for _, sp := range parsed.Spans {
@@ -376,6 +430,54 @@ func (c *AstrLinkGuardClient) detectExternal(ctx context.Context, text string) (
 		})
 	}
 	return out, nil
+}
+
+func (c *AstrLinkGuardClient) detectExternalBatch(ctx context.Context, texts []string) ([][]Span, error) {
+	out := make([][]Span, len(texts))
+	if len(texts) == 1 {
+		spans, err := c.detectExternal(ctx, texts[0])
+		out[0] = spans
+		return out, err
+	}
+
+	sem := make(chan struct{}, min(len(texts), externalGuardMaxConcurrency))
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	var firstErr error
+	recordErr := func(err error) {
+		mu.Lock()
+		if firstErr == nil {
+			firstErr = err
+		}
+		mu.Unlock()
+	}
+
+launch:
+	for i, text := range texts {
+		if err := ctx.Err(); err != nil {
+			recordErr(err)
+			break
+		}
+		select {
+		case sem <- struct{}{}:
+		case <-ctx.Done():
+			recordErr(ctx.Err())
+			break launch
+		}
+		wg.Add(1)
+		go func(idx int, value string) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			spans, err := c.detectExternal(ctx, value)
+			if err != nil {
+				recordErr(err)
+				return
+			}
+			out[idx] = spans
+		}(i, text)
+	}
+	wg.Wait()
+	return out, firstErr
 }
 
 func deriveGuardHealthURL(detectEndpoint string) string {

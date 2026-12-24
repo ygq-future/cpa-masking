@@ -7,8 +7,12 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func TestGuardPrepareDoesNotDownload(t *testing.T) {
@@ -78,6 +82,27 @@ func TestGuardManualDownloadAndDetect(t *testing.T) {
 	if !strings.Contains(engine.Status().Engine, "go") {
 		t.Fatalf("expected Go engine, got %q", engine.Status().Engine)
 	}
+
+	sample := "我叫\u5f20\u4e09，住在\u5317\u4eac\u5e02\u671d\u9633\u533a\u5efa\u56fd\u8def88\u53f7。"
+	texts := []string{
+		sample,
+		strings.Repeat(sample, 30),
+		"",
+		"我叫\u674e\u56db，电话13800138000。",
+	}
+	batched, err := engine.DetectBatch(context.Background(), texts)
+	if err != nil {
+		t.Fatalf("batch detect: %v", err)
+	}
+	for i, text := range texts {
+		single, err := engine.Detect(context.Background(), text)
+		if err != nil {
+			t.Fatalf("single detect[%d]: %v", i, err)
+		}
+		if !reflect.DeepEqual(batched[i], single) {
+			t.Fatalf("batch detect[%d] = %+v, single = %+v", i, batched[i], single)
+		}
+	}
 }
 
 func TestGuardDetectWithLocalModel(t *testing.T) {
@@ -137,6 +162,175 @@ func BenchmarkGuardDetect(b *testing.B) {
 	for b.Loop() {
 		if _, err := client.Detect(context.Background(), text); err != nil {
 			b.Fatal(err)
+		}
+	}
+}
+
+func TestRulesFullyCoverShortField(t *testing.T) {
+	email := "alice@gmail.com"
+	if !rulesFullyCoverShortField(email, []Span{{Start: 0, End: len(email)}}) {
+		t.Fatal("expected exact regex span to cover the field")
+	}
+	spaced := "  " + email + "  "
+	if !rulesFullyCoverShortField(spaced, []Span{{Start: 2, End: 2 + len(email)}}) {
+		t.Fatal("expected surrounding whitespace to be ignored in coverage")
+	}
+	if rulesFullyCoverShortField(email+" x", []Span{{Start: 0, End: len(email)}}) {
+		t.Fatal("expected uncovered trailing text to require Guard")
+	}
+	long := strings.Repeat("a", guardCoveredShortFieldMaxBytes+1)
+	if rulesFullyCoverShortField(long, []Span{{Start: 0, End: len(long)}}) {
+		t.Fatal("expected fields over the short-field bound to require Guard")
+	}
+}
+
+func TestGuardSkipsRegexCoveredShortFields(t *testing.T) {
+	t.Setenv("CPA_MASKING_GUARD_ASSETS", "")
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/detect" {
+			http.NotFound(w, r)
+			return
+		}
+		calls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"spans":[]}`))
+	}))
+	defer srv.Close()
+
+	svc, err := NewService(DefaultConfig(), "", nil)
+	if err != nil {
+		t.Fatalf("NewService failed: %v", err)
+	}
+	defer svc.Close()
+
+	cfg := DefaultConfig()
+	cfg.AstrLinkGuard.Enabled = true
+	cfg.AstrLinkGuard.Endpoint = srv.URL + "/detect"
+	if err := svc.UpdateConfig(cfg); err != nil {
+		t.Fatalf("UpdateConfig failed: %v", err)
+	}
+
+	body, err := json.Marshal(map[string]any{
+		"model": "gpt-4o",
+		"messages": []map[string]string{
+			{"role": "user", "content": "  alice@gmail.com  "},
+			{"role": "user", "content": "+8613800138000"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("marshal request failed: %v", err)
+	}
+	res, err := svc.InterceptRequest(context.Background(), RequestInterceptRequest{
+		RequestID: "guard-skip-1",
+		Body:      body,
+	}, true)
+	if err != nil {
+		t.Fatalf("InterceptRequest failed: %v", err)
+	}
+	if got := calls.Load(); got != 0 {
+		t.Fatalf("expected regex-covered short fields to skip Guard, got %d detect call(s)", got)
+	}
+	var parsed struct {
+		Messages []struct {
+			Content string `json:"content"`
+		} `json:"messages"`
+	}
+	if err := json.Unmarshal(res.Body, &parsed); err != nil {
+		t.Fatalf("unmarshal masked body: %v", err)
+	}
+	for _, msg := range parsed.Messages {
+		if strings.Contains(msg.Content, "alice@gmail.com") || strings.Contains(msg.Content, "13800138000") {
+			t.Fatalf("expected covered values to be masked, got %q", msg.Content)
+		}
+	}
+}
+
+func TestGuardBatchDedupesAndRunsConcurrently(t *testing.T) {
+	t.Setenv("CPA_MASKING_GUARD_ASSETS", "")
+	var calls atomic.Int32
+	var arrivalMu sync.Mutex
+	arrived := 0
+	release := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/detect" {
+			http.NotFound(w, r)
+			return
+		}
+		calls.Add(1)
+		var req struct {
+			Text string `json:"text"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		arrivalMu.Lock()
+		arrived++
+		if arrived == 2 {
+			close(release)
+		}
+		arrivalMu.Unlock()
+		select {
+		case <-release:
+		case <-time.After(2 * time.Second):
+			http.Error(w, "guard calls ran serially", http.StatusServiceUnavailable)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"spans": []map[string]any{
+				{"start": 2, "end": 4, "label": "private_person", "score": 0.95},
+			},
+		})
+	}))
+	defer srv.Close()
+
+	svc, err := NewService(DefaultConfig(), "", nil)
+	if err != nil {
+		t.Fatalf("NewService failed: %v", err)
+	}
+	defer svc.Close()
+
+	cfg := DefaultConfig()
+	cfg.AstrLinkGuard.Enabled = true
+	cfg.AstrLinkGuard.Endpoint = srv.URL + "/detect"
+	if err := svc.UpdateConfig(cfg); err != nil {
+		t.Fatalf("UpdateConfig failed: %v", err)
+	}
+
+	body, err := json.Marshal(map[string]any{
+		"model": "gpt-4o",
+		"messages": []map[string]string{
+			{"role": "user", "content": "我叫张三"},
+			{"role": "user", "content": "我叫张三"},
+			{"role": "user", "content": "我叫李四"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("marshal request failed: %v", err)
+	}
+	res, err := svc.InterceptRequest(context.Background(), RequestInterceptRequest{
+		RequestID: "guard-batch-1",
+		Body:      body,
+	}, true)
+	if err != nil {
+		t.Fatalf("InterceptRequest failed: %v", err)
+	}
+	if got := calls.Load(); got != 2 {
+		t.Fatalf("expected two unique texts to make two concurrent detect calls, got %d", got)
+	}
+	var parsed struct {
+		Messages []struct {
+			Content string `json:"content"`
+		} `json:"messages"`
+	}
+	if err := json.Unmarshal(res.Body, &parsed); err != nil {
+		t.Fatalf("unmarshal masked body: %v", err)
+	}
+	for _, msg := range parsed.Messages {
+		if !strings.Contains(msg.Content, "{{PERSON_") || strings.Contains(msg.Content, "张三") || strings.Contains(msg.Content, "李四") {
+			t.Fatalf("expected every guard-detected person to be masked, got %q", msg.Content)
 		}
 	}
 }

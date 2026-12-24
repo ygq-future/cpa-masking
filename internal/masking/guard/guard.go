@@ -72,11 +72,6 @@ func Load(dir string) (*Model, error) {
 	return &Model{tok: tok, net: nt}, nil
 }
 
-// logits are the network's scores for ids.
-func (m *Model) logits(ids []int) []float32 {
-	return m.net.logits(ids)
-}
-
 // Close releases the model's weights and tokenizer for garbage collection.
 func (m *Model) Close() {
 	if m == nil {
@@ -88,51 +83,121 @@ func (m *Model) Close() {
 
 // Find is what the model finds in text, at Floor, each span with its score.
 func (m *Model) Find(text string) []Span {
-	toks := m.tok.encode(text)
-	n := len(toks)
-	if n == 0 {
+	return m.FindBatch([]string{text})[0]
+}
+
+type inferenceWindow struct {
+	text  int
+	start int
+	end   int
+	ids   []int
+}
+
+// maxBatchRows bounds how many tokens one forward pass processes, limiting
+// temporary memory while still batching windows from several texts.
+const maxBatchRows = 2048
+
+// FindBatch is what the model finds in each text, at Floor, with each span's
+// score. Windows from every text are inferred together in row batches, and
+// each batch's matmuls and attention run on the shared CPU worker split.
+func (m *Model) FindBatch(texts []string) [][]Span {
+	if len(texts) == 0 {
 		return nil
 	}
-	lab := make([]int, n)
-	prob := make([]float64, n)
-	margin := make([]int, n)
-	for i := range margin {
-		margin[i] = -1
-	}
-	for start := 0; ; start = start + window - overlap {
-		end := min(start+window, n)
-		ids := make([]int, 0, end-start+2)
-		ids = append(ids, 0)
-		for _, t := range toks[start:end] {
-			ids = append(ids, t.id)
+	tokensByText := make([][]token, len(texts))
+	labByText := make([][]int, len(texts))
+	probByText := make([][]float64, len(texts))
+	marginByText := make([][]int, len(texts))
+	windows := make([]inferenceWindow, 0, len(texts))
+	for ti, text := range texts {
+		toks := m.tok.encode(text)
+		if len(toks) == 0 {
+			continue
 		}
-		ids = append(ids, 2)
-		lg := m.logits(ids)
-		k := len(labels)
-		for i := 0; i < end-start; i++ {
-			j := start + i
-			mg := min(i, end-start-1-i)
-			if mg <= margin[j] {
-				continue
+		n := len(toks)
+		tokensByText[ti] = toks
+		labByText[ti] = make([]int, n)
+		probByText[ti] = make([]float64, n)
+		marginByText[ti] = make([]int, n)
+		for i := range marginByText[ti] {
+			marginByText[ti][i] = -1
+		}
+		for start := 0; ; start = start + window - overlap {
+			end := min(start+window, n)
+			ids := make([]int, 0, end-start+2)
+			ids = append(ids, 0)
+			for _, t := range toks[start:end] {
+				ids = append(ids, t.id)
 			}
-			row := lg[(i+1)*k : (i+2)*k]
-			best, mx := 0, row[0]
-			for c, v := range row {
-				if v > mx {
-					best, mx = c, v
+			ids = append(ids, 2)
+			windows = append(windows, inferenceWindow{text: ti, start: start, end: end, ids: ids})
+			if end == n {
+				break
+			}
+		}
+	}
+	if len(windows) == 0 {
+		return make([][]Span, len(texts))
+	}
+
+	k := len(labels)
+	for i := 0; i < len(windows); {
+		j := i
+		rows := 0
+		for j < len(windows) {
+			n := len(windows[j].ids)
+			if j > i && rows+n > maxBatchRows {
+				break
+			}
+			rows += n
+			j++
+		}
+		batch := windows[i:j]
+		idsList := make([][]int, len(batch))
+		segments := make([]int, len(batch))
+		for x := range batch {
+			idsList[x] = batch[x].ids
+			segments[x] = len(batch[x].ids)
+		}
+		logits := m.net.logitsBatch(idsList, segments)
+		rowOffset := 0
+		for _, w := range batch {
+			n := w.end - w.start
+			margin := marginByText[w.text]
+			lab := labByText[w.text]
+			prob := probByText[w.text]
+			for tok := range n {
+				at := w.start + tok
+				mg := min(tok, n-1-tok)
+				if mg <= margin[at] {
+					continue
 				}
+				rowStart := (rowOffset + tok + 1) * k
+				row := logits[rowStart : rowStart+k]
+				best, mx := 0, row[0]
+				for c, v := range row {
+					if v > mx {
+						best, mx = c, v
+					}
+				}
+				var sum float64
+				for _, v := range row {
+					sum += math.Exp(float64(v - mx))
+				}
+				margin[at], lab[at], prob[at] = mg, best, 1/sum
 			}
-			var sum float64
-			for _, v := range row {
-				sum += math.Exp(float64(v - mx))
-			}
-			margin[j], lab[j], prob[j] = mg, best, 1/sum
+			rowOffset += len(w.ids)
 		}
-		if end == n {
-			break
+		i = j
+	}
+
+	out := make([][]Span, len(texts))
+	for ti, toks := range tokensByText {
+		if len(toks) > 0 {
+			out[ti] = decode(toks, labByText[ti], probByText[ti])
 		}
 	}
-	return decode(toks, lab, prob)
+	return out
 }
 
 // decode reads the tokens' BIO tags (lab, by index into labels) into
