@@ -763,9 +763,73 @@
     .history-toolbar {
       display: flex; align-items: center; flex-wrap: wrap; gap: 8px;
     }
-    .history-search {
-      width: 220px; height: 28px; min-height: 28px; padding: 0 10px;
-      font-family: var(--font-mono); font-size: 11.5px;
+    .search-box {
+      position: relative;
+      display: flex;
+      align-items: center;
+      height: 32px;
+      width: 240px;
+      min-width: 160px;
+      padding: 0 9px 0 30px;
+      border-radius: 10px;
+      border: 1px solid var(--border-color);
+      background: var(--bg-secondary);
+      transition:
+        border-color var(--dur-hover) var(--ease-out-strong),
+        box-shadow var(--dur-hover) var(--ease-out-strong);
+    }
+    .search-box:focus-within {
+      border-color: var(--border-hover);
+      box-shadow: 0 0 0 3px var(--primary-10);
+    }
+    .search-box-icon {
+      position: absolute;
+      left: 9px;
+      color: var(--text-quaternary);
+      pointer-events: none;
+    }
+    .search-box input {
+      flex: 1;
+      min-width: 0;
+      height: 100%;
+      padding: 0;
+      border: 0;
+      outline: none;
+      background: transparent;
+      color: var(--text-primary);
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      text-overflow: ellipsis;
+    }
+    .search-box input::placeholder {
+      color: var(--text-tertiary);
+    }
+    .search-box input::-webkit-search-cancel-button,
+    .search-box input::-webkit-search-decoration {
+      -webkit-appearance: none;
+      appearance: none;
+    }
+    .search-clear {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      width: 19px;
+      height: 19px;
+      margin-right: -3px;
+      border: 0;
+      border-radius: 9999px;
+      background: color-mix(in srgb, var(--text-primary) 8%, transparent);
+      color: var(--text-secondary);
+      cursor: pointer;
+    }
+    .search-clear:hover {
+      color: var(--text-primary);
+    }
+    @media (max-width: 720px) {
+      .history-toolbar .search-box {
+        width: 100%;
+        flex: 1 1 180px;
+      }
     }
     .copy-chip {
       cursor: pointer; display: inline-block; max-width: 280px; overflow: hidden;
@@ -830,7 +894,7 @@
     .badge-err { background: var(--failure-badge-bg); color: var(--failure-badge-text); border-color: var(--failure-badge-border); }
 
     /* Tables */
-    .usage-section { display: flex; flex-direction: column; gap: 10px; }
+    .usage-section { display: flex; flex-direction: column; gap: 16px; }
     .usage-section-header { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px; }
     .usage-section-title {
       margin: 0; display: inline-flex; align-items: center; gap: 8px;
@@ -1133,9 +1197,21 @@
               <span id="requestCountBadge" class="tab-count">0</span>
             </h3>
             <div class="history-toolbar">
-              <input type="text" id="requestSearchInput" class="cp-input history-search" placeholder="搜索请求 / 模型 / 原文 / 占位符" oninput="onRequestSearchInput()">
-              <button type="button" id="btnToggleRequestOrig" class="btn btn-secondary btn-xs" onclick="toggleRequestOriginals()">隐藏原文</button>
-              <button type="button" class="btn btn-danger-ghost btn-xs" onclick="clearRequests()">清空记录</button>
+              <form class="search-box" role="search" autocomplete="off" onsubmit="event.preventDefault()">
+                <svg class="icon icon-sm search-box-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <circle cx="11" cy="11" r="8"/>
+                  <line x1="21" y1="21" x2="16.65" y2="16.65"/>
+                </svg>
+                <input type="search" id="requestSearchInput" name="request-history-filter" placeholder="搜索请求 / 模型 / 原文 / 占位符" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" enterkeyhint="search" aria-label="过滤请求记录" data-form-type="other" data-lpignore="true" data-1p-ignore="true" oninput="onRequestSearchInput()">
+                <button type="button" id="btnClearRequestSearch" class="search-clear" hidden onclick="clearRequestSearch()" aria-label="清除搜索">
+                  <svg class="icon icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <line x1="18" y1="6" x2="6" y2="18"/>
+                    <line x1="6" y1="6" x2="18" y2="18"/>
+                  </svg>
+                </button>
+              </form>
+              <button type="button" id="btnToggleRequestOrig" class="btn btn-secondary" onclick="toggleRequestOriginals()">隐藏原文</button>
+              <button type="button" class="btn btn-danger-ghost" onclick="clearRequests()">清空记录</button>
             </div>
           </div>
           <div id="requestRecordsWrap" class="usage-table-wrap">
@@ -1484,7 +1560,8 @@
     </div>
   </div>
 
-  <!-- Fallback Management Key Modal (Only shown on 401 or manual click) -->
+  <!-- Fallback Management Key Modal (injected on demand to keep password inputs out of the DOM) -->
+  <template id="keyModalTemplate">
   <div id="keyModal" class="modal-backdrop" hidden onclick="if (event.target === this) closeKeyModal()">
     <div class="modal" role="dialog" aria-modal="true" aria-labelledby="keyModalTitle">
       <div class="modal-header">
@@ -1522,6 +1599,7 @@
       </div>
     </div>
   </div>
+  </template>
 
   <div id="confirmModal" class="modal-backdrop" hidden onclick="if (event.target === this) resolveConfirm(false)">
     <div class="modal" role="alertdialog" aria-modal="true" aria-labelledby="confirmTitle" aria-describedby="confirmDesc">
@@ -1790,6 +1868,24 @@
       } catch (_) {}
     }
 
+    function ensureKeyModal() {
+      let modal = el("keyModal");
+      if (modal) return modal;
+      const template = el("keyModalTemplate");
+      if (!template) return null;
+      const fragment = template.content.cloneNode(true);
+      modal = fragment.querySelector("#keyModal");
+      if (!modal) return null;
+      template.parentNode.insertBefore(fragment, template.nextSibling);
+      const input = modal.querySelector("#manualKeyInput");
+      if (input) {
+        input.addEventListener("keydown", (e) => {
+          if (e.key === "Enter") submitManualKey();
+        });
+      }
+      return modal;
+    }
+
     function toggleKeyVisibility() {
       const input = el("manualKeyInput");
       const btn = el("btnToggleKeyVis");
@@ -1800,7 +1896,9 @@
     }
 
     function openKeyModal(errMsg) {
+      ensureKeyModal();
       const modal = el("keyModal");
+      if (modal) clearTimeout(modal._hideTimer);
       const input = el("manualKeyInput");
       const errBox = el("keyModalError");
       if (input) {
@@ -1823,7 +1921,11 @@
       const modal = el("keyModal");
       if (!modal) return;
       modal.classList.remove("is-open");
-      setTimeout(() => { modal.hidden = true; }, 180);
+      clearTimeout(modal._hideTimer);
+      modal._hideTimer = setTimeout(() => { modal.hidden = true; }, 180);
+      setTimeout(() => {
+        if (modal.hidden && !modal.classList.contains("is-open")) modal.remove();
+      }, 260);
     }
 
     let confirmResolver = null;
@@ -3059,12 +3161,26 @@
     }
 
     function onRequestSearchInput() {
+      const input = el("requestSearchInput");
+      const clearBtn = el("btnClearRequestSearch");
+      if (clearBtn) clearBtn.hidden = !(input && input.value);
       if (requestSearchTimer) clearTimeout(requestSearchTimer);
       requestSearchTimer = setTimeout(() => {
         const wrap = el("requestRecordsWrap");
         if (wrap) wrap.scrollTop = 0;
         fetchRequestPage(0, "replace");
       }, 200);
+    }
+
+    function clearRequestSearch() {
+      const input = el("requestSearchInput");
+      if (input) {
+        input.value = "";
+        input.focus();
+      }
+      const clearBtn = el("btnClearRequestSearch");
+      if (clearBtn) clearBtn.hidden = true;
+      onRequestSearchInput();
     }
 
     async function fetchRequestPage(offset, strategy) {
