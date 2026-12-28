@@ -1,6 +1,7 @@
 package masking
 
 import (
+	"bytes"
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
@@ -181,26 +182,85 @@ func (v *Vault) RestoreText(s string) (string, int) {
 // RestoreJSONRaw restores placeholders inside a raw JSON byte slice, escaping
 // restored strings so quotes, newlines, and backslashes stay valid JSON.
 func (v *Vault) RestoreJSONRaw(raw []byte) ([]byte, int) {
-	s := string(raw)
-	if !strings.Contains(s, "{{") || v.Len() == 0 {
+	if !bytes.Contains(raw, []byte("{{")) || v.Len() == 0 {
 		return raw, 0
 	}
-	replaced := 0
-	out := placeholderLooseRe.ReplaceAllStringFunc(s, func(match string) string {
-		canonical := canonicalizePlaceholder(match)
-		if canonical == "" {
-			return match
+	var root any
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	if !json.Valid(raw) || dec.Decode(&root) != nil {
+		return raw, 0
+	}
+	count := 0
+	var walk func(any, string) any
+	walk = func(value any, path string) any {
+		switch obj := value.(type) {
+		case map[string]any:
+			if (path == ".content" || path == ".content_block" || path == ".delta" || path == ".candidates.content.parts" || path == ".response.candidates.content.parts") && signedThinking(obj) {
+				return obj
+			}
+			for k, child := range obj {
+				next := path + "." + k
+				// Application payloads never acquire protocol semantics. Bound the
+				// path even for deeply nested data and keys containing dots.
+				if path == "data" || len(next) > 80 || strings.Contains(k, ".") {
+					next = "data"
+				}
+				if k == "arguments" && ((path == "" && (obj["type"] == "response.function_call_arguments.done" || obj["type"] == "function_call")) || ((path == ".output" || path == ".response.output" || path == ".item") && obj["type"] == "function_call")) {
+					next = "encoded"
+				}
+				obj[k] = walk(child, next)
+			}
+		case []any:
+			for i, child := range obj {
+				obj[i] = walk(child, path)
+			}
+		case string:
+			var out string
+			var n int
+			switch path {
+			case "encoded", ".choices.message.tool_calls.function.arguments", ".choices.delta.tool_calls.function.arguments", ".choices.message.function_call.arguments", ".choices.delta.function_call.arguments", ".delta.partial_json":
+				out, n = v.restoreJSONFragment(obj)
+			default:
+				out, n = v.RestoreText(obj)
+			}
+			count += n
+			return out
 		}
-		if orig, ok := v.Lookup(canonical); ok {
-			replaced++
-			return escapeForJSONString(orig)
+		return value
+	}
+	root = walk(root, "")
+	if count == 0 {
+		return raw, 0
+	}
+	encoded, err := json.Marshal(root)
+	if err != nil {
+		return raw, 0
+	}
+	return encoded, count
+}
+
+// Signed reasoning must round-trip byte-for-byte, including its placeholders.
+func signedThinking(obj map[string]any) bool {
+	switch obj["type"] {
+	case "thinking", "thinking_delta", "signature_delta", "redacted_thinking":
+		return true
+	}
+	return obj["thought"] == true
+}
+
+// Tool deltas contain JSON within a JSON string. Escape the replacement for
+// the inner document; marshaling the outer event adds the second layer.
+func (v *Vault) restoreJSONFragment(s string) (string, int) {
+	count := 0
+	out := placeholderLooseRe.ReplaceAllStringFunc(s, func(match string) string {
+		if original, ok := v.Lookup(canonicalizePlaceholder(match)); ok {
+			count++
+			return escapeForJSONString(original)
 		}
 		return match
 	})
-	if replaced == 0 {
-		return raw, 0
-	}
-	return []byte(out), replaced
+	return out, count
 }
 
 func (v *Vault) makePlaceholder(label, original string) string {

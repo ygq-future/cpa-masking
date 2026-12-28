@@ -233,13 +233,13 @@ type redactionBatchResult struct {
 
 // redactBatch redacts every text sharing one batched Guard call.
 func (r *Redactor) redactBatch(ctx context.Context, texts []string) []redactionResult {
-	return r.redactBatchWithMeta(ctx, texts, nil).Results
+	return r.redactBatchWithMeta(ctx, texts, nil, nil).Results
 }
 
 // redactBatchWithMeta redacts every text sharing one batched Guard call and
 // reports whether Guard ran plus its total inference duration. guardAllowed
 // optionally marks which texts may enter Guard; nil means all texts are eligible.
-func (r *Redactor) redactBatchWithMeta(ctx context.Context, texts []string, guardAllowed []bool) redactionBatchResult {
+func (r *Redactor) redactBatchWithMeta(ctx context.Context, texts []string, guardAllowed []bool, known [][]Span) redactionBatchResult {
 	results := make([]redactionResult, len(texts))
 	spansByText := make([][]Span, len(texts))
 	done := make([]bool, len(texts))
@@ -252,6 +252,9 @@ func (r *Redactor) redactBatchWithMeta(ctx context.Context, texts []string, guar
 			continue
 		}
 		spans := r.ruleSpans(text)
+		if known != nil {
+			spans = append(spans, known[i]...)
+		}
 		spansByText[i] = spans
 		eligible := guardAllowed == nil || i >= len(guardAllowed) || guardAllowed[i]
 		if eligible && r.cfg.AstrLinkGuard.Enabled && r.guard != nil && !rulesFullyCoverField(text, spans) {
@@ -507,6 +510,11 @@ func mergeSpans(spans []Span) []Span {
 		}
 		last := &out[len(out)-1]
 		if sp.Start < last.End {
+			// Never expose the suffix of a previously masked value on a partial overlap.
+			if sp.Source == "vault" || last.Source == "vault" {
+				last.End = max(last.End, sp.End)
+				last.Source = "vault"
+			}
 			continue
 		}
 		out = append(out, sp)

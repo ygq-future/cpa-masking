@@ -132,6 +132,7 @@ type PreviewResult struct {
 type streamRestoreState struct {
 	mu      sync.Mutex
 	pending map[string]string
+	header  []byte // SSE fields preceding a possible block stop
 }
 
 // Service coordinates request redaction, response/SSE restoration, config persistence,
@@ -709,8 +710,8 @@ func (s *Service) InterceptRequest(ctx context.Context, req RequestInterceptRequ
 	modified := false
 
 	var fields []requestTextField
-	collectRequestFields(root, func(path, val string, set func(string)) {
-		fields = append(fields, requestTextField{path: path, value: val, set: set})
+	collectRequestFields(root, func(origin fieldOrigin, path, val string, set func(string)) {
+		fields = append(fields, requestTextField{origin: origin, path: path, value: val, set: set})
 	})
 	if len(fields) > 0 {
 		texts := make([]string, len(fields))
@@ -721,8 +722,12 @@ func (s *Service) InterceptRequest(ctx context.Context, req RequestInterceptRequ
 		guardAllowed := make([]bool, len(fields))
 		for i, field := range fields {
 			guardAllowed[i] = allowGuard && isMessageFieldPath(field.path)
+			// Never expand the scope of external inference to new fields.
+			if redactor.guard.IsExternal() && field.origin == localTool {
+				guardAllowed[i] = false
+			}
 		}
-		batch := redactor.redactBatchWithMeta(ctx, texts, guardAllowed)
+		batch := redactor.redactBatchWithMeta(ctx, texts, guardAllowed, redactor.vault.knownToolSpans(fields))
 		guardCalled = batch.GuardCalled
 		guardDuration = batch.GuardDuration
 		for i, field := range fields {
@@ -780,7 +785,9 @@ func isMessageFieldPath(path string) bool {
 
 func decodeJSONObject(raw []byte) (map[string]any, bool) {
 	var root map[string]any
-	if err := json.Unmarshal(raw, &root); err != nil || root == nil {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	if !json.Valid(raw) || dec.Decode(&root) != nil || root == nil {
 		return nil, false
 	}
 	return root, true
@@ -847,7 +854,7 @@ func (s *Service) InterceptStreamChunk(_ context.Context, req StreamChunkInterce
 	if !changed {
 		return StreamChunkInterceptResponse{}, nil
 	}
-	return StreamChunkInterceptResponse{Body: out}, nil
+	return StreamChunkInterceptResponse{Body: out, DropChunk: len(out) == 0}, nil
 }
 
 // HandleRequestComplete cleans up per-request streaming state and persists its request record.
@@ -912,26 +919,42 @@ func (s *Service) getStreamState(requestID string) *streamRestoreState {
 }
 
 func (s *Service) restoreSSEChunk(st *streamRestoreState, chunk []byte) ([]byte, int, bool) {
+	// While a Claude text suffix is held, retain an unfinished SSE header
+	// across hook calls. The final delta must precede every field of the
+	// stop event, including comments and id, not merely its data line.
+	resumed := len(st.header) > 0
+	if resumed {
+		chunk = append(st.header, chunk...)
+		st.header = nil
+	}
 	trimmed := bytes.TrimSpace(chunk)
 	if len(trimmed) > 0 && trimmed[0] == '{' {
+		// Bare stream records use newline separation, not SSE headers.
+		if extra := flushClaudeText(st, trimmed); extra != nil {
+			return append(append(extra, '\n'), chunk...), 0, true
+		}
 		newPayload, restored, changed, handled := s.restoreSSEJSONDelta(st, trimmed)
 		if handled {
 			if changed {
-				return newPayload, restored, true
+				return bytes.Replace(chunk, trimmed, newPayload, 1), restored, true
 			}
 			return chunk, restored, false
 		}
 		if out, count := s.vault.RestoreJSONRaw(trimmed); count > 0 {
-			return out, count, true
+			return bytes.Replace(chunk, trimmed, out, 1), count, true
 		}
 		return chunk, 0, false
 	}
 
 	lines := bytes.Split(chunk, []byte("\n"))
-	anyChanged := false
+	anyChanged := resumed
+	eventStart := 0
 	totalRestored := 0
 
 	for i, line := range lines {
+		if i < len(lines)-1 && (len(line) == 0 || bytes.Equal(line, []byte("\r"))) {
+			eventStart = i + 1
+		}
 		trimmed := bytes.TrimSpace(line)
 		if !bytes.HasPrefix(trimmed, []byte("data:")) {
 			continue
@@ -941,6 +964,11 @@ func (s *Service) restoreSSEChunk(st *streamRestoreState, chunk []byte) ([]byte,
 			continue
 		}
 
+		if extra := flushClaudeText(st, payload); extra != nil {
+			lines[eventStart] = fmt.Appendf(nil, "event: content_block_delta\ndata: %s\n\n%s", extra, lines[eventStart])
+			anyChanged = true
+		}
+		eventStart = i + 1
 		if newPayload, restored, changed, handled := s.restoreSSEJSONDelta(st, payload); handled {
 			totalRestored += restored
 			if changed {
@@ -957,15 +985,62 @@ func (s *Service) restoreSSEChunk(st *streamRestoreState, chunk []byte) ([]byte,
 		}
 	}
 
+	if eventStart < len(lines) && len(st.pending) > 0 {
+		for slot := range st.pending {
+			if !strings.HasPrefix(slot, "anthropic:") {
+				continue
+			}
+			tail := bytes.Join(lines[eventStart:], []byte("\n"))
+			if len(tail) > 0 && len(tail) <= 64<<10 {
+				st.header = bytes.Clone(tail)
+				lines = lines[:eventStart+1]
+				lines[eventStart] = nil
+				anyChanged = true
+			}
+			break
+		}
+	}
 	if !anyChanged {
 		return chunk, totalRestored, false
 	}
 	return bytes.Join(lines, []byte("\n")), totalRestored, true
 }
 
+// A block stop has no text field, so insert one final delta before it.
+func flushClaudeText(st *streamRestoreState, payload []byte) []byte {
+	if len(st.pending) == 0 || !bytes.Contains(payload, []byte("content_block_stop")) {
+		return nil
+	}
+	stop, ok := decodeJSONObject(payload)
+	if !ok || stop["type"] != "content_block_stop" {
+		return nil
+	}
+	slot := anthropicSlot(stop)
+	held := st.pending[slot]
+	if held == "" {
+		return nil
+	}
+	delete(st.pending, slot)
+	extra, _ := json.Marshal(map[string]any{"type": "content_block_delta", "index": stop["index"], "delta": map[string]any{"type": "text_delta", "text": held}})
+	return extra
+}
+
+func streamIndex(m map[string]any, fallback int) int {
+	if n, ok := m["index"].(json.Number); ok {
+		if i, err := n.Int64(); err == nil && i >= 0 {
+			return int(i)
+		}
+	}
+	return fallback
+}
+
+func anthropicSlot(obj map[string]any) string {
+	return fmt.Sprintf("anthropic:%v", obj["index"])
+}
+
 func (s *Service) restoreSSEJSONDelta(st *streamRestoreState, payload []byte) ([]byte, int, bool, bool) {
-	var obj map[string]any
-	if err := json.Unmarshal(payload, &obj); err != nil {
+	obj, ok := decodeJSONObject(payload)
+	if !ok {
 		return payload, 0, false, false
 	}
 
@@ -982,9 +1057,13 @@ func (s *Service) restoreSSEJSONDelta(st *streamRestoreState, payload []byte) ([
 		combined := st.pending[slot] + str
 		delete(st.pending, slot)
 
-		restored, count := s.vault.RestoreText(combined)
+		restore := s.vault.RestoreText
+		if strings.HasPrefix(slot, "args:") {
+			restore = s.vault.restoreJSONFragment
+		}
+		ready, hold := splitTrailingPartialPlaceholder(combined)
+		emit, count := restore(ready)
 		totalRestored += count
-		emit, hold := splitTrailingPartialPlaceholder(restored)
 		if hold != "" {
 			st.pending[slot] = hold
 		}
@@ -1000,6 +1079,7 @@ func (s *Service) restoreSSEJSONDelta(st *streamRestoreState, payload []byte) ([
 			if !ok {
 				continue
 			}
+			ci = streamIndex(chMap, ci)
 			if reason, ok := chMap["finish_reason"].(string); ok && reason != "" {
 				finished = true
 			}
@@ -1026,7 +1106,7 @@ func (s *Service) restoreSSEJSONDelta(st *streamRestoreState, payload []byte) ([
 						}
 						if fn, ok := tcMap["function"].(map[string]any); ok {
 							if args, ok := fn["arguments"].(string); ok {
-								if out, c := processText(fmt.Sprintf("args:%d:%d", ci, ti), args); c {
+								if out, c := processText(fmt.Sprintf("args:%d:%d", ci, streamIndex(tcMap, ti)), args); c {
 									fn["arguments"] = out
 									changed = true
 								}
@@ -1039,14 +1119,17 @@ func (s *Service) restoreSSEJSONDelta(st *streamRestoreState, payload []byte) ([
 	}
 
 	if delta, ok := obj["delta"].(map[string]any); ok {
+		if signedThinking(delta) {
+			return payload, 0, false, true
+		}
 		if text, ok := delta["text"].(string); ok {
-			if out, c := processText("anthropic:text", text); c {
+			if out, c := processText(anthropicSlot(obj), text); c {
 				delta["text"] = out
 				changed = true
 			}
 		}
 		if pj, ok := delta["partial_json"].(string); ok {
-			if out, c := processText("anthropic:partial_json", pj); c {
+			if out, c := processText("args:"+anthropicSlot(obj), pj); c {
 				delta["partial_json"] = out
 				changed = true
 			}
@@ -1054,7 +1137,11 @@ func (s *Service) restoreSSEJSONDelta(st *streamRestoreState, payload []byte) ([
 	}
 
 	if deltaStr, ok := obj["delta"].(string); ok {
-		if out, c := processText("delta", deltaStr); c {
+		slot := "delta"
+		if obj["type"] == "response.function_call_arguments.delta" {
+			slot = fmt.Sprintf("args:responses:%v", obj["output_index"])
+		}
+		if out, c := processText(slot, deltaStr); c {
 			obj["delta"] = out
 			changed = true
 		}
@@ -1105,6 +1192,10 @@ func (s *Service) restoreSSEJSONDelta(st *streamRestoreState, payload []byte) ([
 				if !ok {
 					continue
 				}
+				ci = streamIndex(chMap, ci)
+				if reason, _ := chMap["finish_reason"].(string); reason == "" {
+					continue
+				}
 				delta, ok := chMap["delta"].(map[string]any)
 				if !ok {
 					continue
@@ -1115,7 +1206,7 @@ func (s *Service) restoreSSEJSONDelta(st *streamRestoreState, payload []byte) ([
 			}
 		}
 		if delta, ok := obj["delta"].(map[string]any); ok {
-			flushSlot("anthropic:text", delta, "text")
+			flushSlot(anthropicSlot(obj), delta, "text")
 		}
 	}
 
@@ -1156,28 +1247,29 @@ func isPlaceholderBodyRune(r rune) bool {
 }
 
 type requestTextField struct {
-	path  string
-	value string
-	set   func(string)
+	origin fieldOrigin
+	path   string
+	value  string
+	set    func(string)
 }
 
-func collectRequestFields(root map[string]any, collect func(path, value string, set func(string))) {
+func collectRequestFields(root map[string]any, collect fieldCollector) {
 	if inner, ok := root["request"].(map[string]any); ok {
 		collectRequestFields(inner, collect)
 	}
 
 	if s, ok := root["instructions"].(string); ok {
-		collect("instructions", s, func(out string) { root["instructions"] = out })
+		collect(messageField, "instructions", s, func(out string) { root["instructions"] = out })
 	}
 
 	if s, ok := root["prompt"].(string); ok {
-		collect("prompt", s, func(out string) { root["prompt"] = out })
+		collect(messageField, "prompt", s, func(out string) { root["prompt"] = out })
 	}
 
 	if sys, ok := root["system"]; ok {
 		switch v := sys.(type) {
 		case string:
-			collect("system", v, func(out string) { root["system"] = out })
+			collect(messageField, "system", v, func(out string) { root["system"] = out })
 		case []any:
 			collectContentBlocks("system", v, collect)
 		}
@@ -1189,10 +1281,16 @@ func collectRequestFields(root map[string]any, collect func(path, value string, 
 			if !ok {
 				continue
 			}
+			calls, _ := msgMap["tool_calls"].([]any)
+			for j, call := range calls {
+				tc, _ := call.(map[string]any)
+				fn, _ := tc["function"].(map[string]any)
+				collectToolField(fmt.Sprintf("messages[%d].tool_calls[%d].function", i, j), fn, "arguments", collect)
+			}
 			prefix := fmt.Sprintf("messages[%d].content", i)
 			switch content := msgMap["content"].(type) {
 			case string:
-				collect(prefix, content, func(out string) { msgMap["content"] = out })
+				collect(messageField, prefix, content, func(out string) { msgMap["content"] = out })
 			case []any:
 				collectContentBlocks(prefix, content, collect)
 			}
@@ -1202,23 +1300,27 @@ func collectRequestFields(root map[string]any, collect func(path, value string, 
 	if inp, ok := root["input"]; ok {
 		switch v := inp.(type) {
 		case string:
-			collect("input", v, func(out string) { root["input"] = out })
+			collect(messageField, "input", v, func(out string) { root["input"] = out })
 		case []any:
 			for i, item := range v {
 				itemMap, ok := item.(map[string]any)
 				if !ok {
 					continue
 				}
-				if itemType, _ := itemMap["type"].(string); itemType == "function_call_output" {
+				switch itemMap["type"] {
+				case "function_call":
+					collectToolField(fmt.Sprintf("input[%d]", i), itemMap, "arguments", collect)
+					continue
+				case "function_call_output":
 					if outStr, ok := itemMap["output"].(string); ok {
-						collect(fmt.Sprintf("input[%d].output", i), outStr, func(out string) { itemMap["output"] = out })
+						collect(messageField, fmt.Sprintf("input[%d].output", i), outStr, func(out string) { itemMap["output"] = out })
 					}
 					continue
 				}
 				prefix := fmt.Sprintf("input[%d].content", i)
 				switch content := itemMap["content"].(type) {
 				case string:
-					collect(prefix, content, func(out string) { itemMap["content"] = out })
+					collect(messageField, prefix, content, func(out string) { itemMap["content"] = out })
 				case []any:
 					collectContentBlocks(prefix, content, collect)
 				}
@@ -1247,32 +1349,36 @@ func collectRequestFields(root map[string]any, collect func(path, value string, 
 	}
 }
 
-func collectContentBlocks(prefix string, blocks []any, collect func(path, value string, set func(string))) {
+func collectContentBlocks(prefix string, blocks []any, collect fieldCollector) {
 	for i, b := range blocks {
 		bMap, ok := b.(map[string]any)
 		if !ok {
 			continue
 		}
 		blockType, _ := bMap["type"].(string)
-		if blockType == "thinking" || blockType == "redacted_thinking" || blockType == "image" || blockType == "image_url" || blockType == "tool_use" {
+		if blockType == "thinking" || blockType == "redacted_thinking" || blockType == "image" || blockType == "image_url" {
+			continue
+		}
+		if blockType == "tool_use" {
+			collectToolField(fmt.Sprintf("%s[%d]", prefix, i), bMap, "input", collect)
 			continue
 		}
 		if blockType == "tool_result" {
 			switch content := bMap["content"].(type) {
 			case string:
-				collect(fmt.Sprintf("%s[%d].content", prefix, i), content, func(out string) { bMap["content"] = out })
+				collect(messageField, fmt.Sprintf("%s[%d].content", prefix, i), content, func(out string) { bMap["content"] = out })
 			case []any:
 				collectContentBlocks(fmt.Sprintf("%s[%d].content", prefix, i), content, collect)
 			}
 			continue
 		}
 		if text, ok := bMap["text"].(string); ok {
-			collect(fmt.Sprintf("%s[%d].text", prefix, i), text, func(out string) { bMap["text"] = out })
+			collect(messageField, fmt.Sprintf("%s[%d].text", prefix, i), text, func(out string) { bMap["text"] = out })
 		}
 	}
 }
 
-func collectGeminiParts(prefix string, parts []any, collect func(path, value string, set func(string))) {
+func collectGeminiParts(prefix string, parts []any, collect fieldCollector) {
 	for i, p := range parts {
 		pMap, ok := p.(map[string]any)
 		if !ok {
@@ -1281,8 +1387,17 @@ func collectGeminiParts(prefix string, parts []any, collect func(path, value str
 		if thought, _ := pMap["thought"].(bool); thought {
 			continue
 		}
+		for _, key := range []string{"functionCall", "function_call", "functionResponse", "function_response"} {
+			if fn, ok := pMap[key].(map[string]any); ok {
+				field := "args"
+				if key == "functionResponse" || key == "function_response" {
+					field = "response"
+				}
+				collectToolField(fmt.Sprintf("%s[%d].%s", prefix, i, key), fn, field, collect)
+			}
+		}
 		if text, ok := pMap["text"].(string); ok {
-			collect(fmt.Sprintf("%s[%d].text", prefix, i), text, func(out string) { pMap["text"] = out })
+			collect(messageField, fmt.Sprintf("%s[%d].text", prefix, i), text, func(out string) { pMap["text"] = out })
 		}
 	}
 }
